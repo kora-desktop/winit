@@ -47,7 +47,7 @@ impl Drop for Window {
     ///
     /// See [`Window`] for more details.
     fn drop(&mut self) {
-        self.window.maybe_wait_on_main(|w| {
+        self.window.maybe_wait_on_main(|w: &_| {
             // If the window is in exclusive fullscreen, we must restore the desktop
             // video mode (generally this would be done on application exit, but
             // closing the window doesn't necessarily always mean application exit,
@@ -495,7 +495,7 @@ impl Window {
     pub fn id(&self) -> WindowId {
         let _span = tracing::debug_span!("winit::Window::id",).entered();
 
-        self.window.maybe_wait_on_main(|w| WindowId(w.id()))
+        self.window.maybe_wait_on_main(|w: &_| WindowId(w.id()))
     }
 
     /// Returns the scale factor that can be used to map logical pixels to physical pixels, and
@@ -563,7 +563,7 @@ impl Window {
     pub fn scale_factor(&self) -> f64 {
         let _span = tracing::debug_span!("winit::Window::scale_factor",).entered();
 
-        self.window.maybe_wait_on_main(|w| w.scale_factor())
+        self.window.maybe_wait_on_main(|w: &_| w.scale_factor())
     }
 
     /// Queues a [`WindowEvent::RedrawRequested`] event to be emitted that aligns with the windowing
@@ -678,7 +678,7 @@ impl Window {
     pub fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
         let _span = tracing::debug_span!("winit::Window::inner_position",).entered();
 
-        self.window.maybe_wait_on_main(|w| w.inner_position())
+        self.window.maybe_wait_on_main(|w: &_| w.inner_position())
     }
 
     /// Returns the position of the top-left hand corner of the window relative to the
@@ -701,7 +701,7 @@ impl Window {
     pub fn outer_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
         let _span = tracing::debug_span!("winit::Window::outer_position",).entered();
 
-        self.window.maybe_wait_on_main(|w| w.outer_position())
+        self.window.maybe_wait_on_main(|w: &_| w.outer_position())
     }
 
     /// Modifies the position of the window.
@@ -758,7 +758,7 @@ impl Window {
     pub fn inner_size(&self) -> PhysicalSize<u32> {
         let _span = tracing::debug_span!("winit::Window::inner_size",).entered();
 
-        self.window.maybe_wait_on_main(|w| w.inner_size())
+        self.window.maybe_wait_on_main(|w: &_| w.inner_size())
     }
 
     /// Request the new size for the window.
@@ -804,7 +804,7 @@ impl Window {
             size = ?size
         )
         .entered();
-        self.window.maybe_wait_on_main(|w| w.request_inner_size(size))
+        self.window.maybe_wait_on_main(|w: &_| w.request_inner_size(size))
     }
 
     /// Returns the physical size of the entire window.
@@ -821,7 +821,7 @@ impl Window {
     #[inline]
     pub fn outer_size(&self) -> PhysicalSize<u32> {
         let _span = tracing::debug_span!("winit::Window::outer_size",).entered();
-        self.window.maybe_wait_on_main(|w| w.outer_size())
+        self.window.maybe_wait_on_main(|w: &_| w.outer_size())
     }
 
     /// Sets a minimum dimension size for the window.
@@ -888,7 +888,7 @@ impl Window {
     #[inline]
     pub fn resize_increments(&self) -> Option<PhysicalSize<u32>> {
         let _span = tracing::debug_span!("winit::Window::resize_increments",).entered();
-        self.window.maybe_wait_on_main(|w| w.resize_increments())
+        self.window.maybe_wait_on_main(|w: &_| w.resize_increments())
     }
 
     /// Sets window resize increments.
@@ -924,7 +924,7 @@ impl Window {
     #[inline]
     pub fn set_title(&self, title: &str) {
         let _span = tracing::debug_span!("winit::Window::set_title", title).entered();
-        self.window.maybe_wait_on_main(|w| w.set_title(title))
+        self.window.maybe_wait_on_main(|w: &_| w.set_title(title))
     }
 
     /// Change the window transparency state.
@@ -988,7 +988,7 @@ impl Window {
     #[inline]
     pub fn is_visible(&self) -> Option<bool> {
         let _span = tracing::debug_span!("winit::Window::is_visible",).entered();
-        self.window.maybe_wait_on_main(|w| w.is_visible())
+        self.window.maybe_wait_on_main(|w: &_| w.is_visible())
     }
 
     /// Sets whether the window is resizable or not.
@@ -1021,7 +1021,7 @@ impl Window {
     #[inline]
     pub fn is_resizable(&self) -> bool {
         let _span = tracing::debug_span!("winit::Window::is_resizable",).entered();
-        self.window.maybe_wait_on_main(|w| w.is_resizable())
+        self.window.maybe_wait_on_main(|w: &_| w.is_resizable())
     }
 
     /// Sets the enabled window buttons.
@@ -1047,7 +1047,7 @@ impl Window {
     /// - **Web / iOS / Android:** Unsupported. Always returns [`WindowButtons::all`].
     pub fn enabled_buttons(&self) -> WindowButtons {
         let _span = tracing::debug_span!("winit::Window::enabled_buttons",).entered();
-        self.window.maybe_wait_on_main(|w| w.enabled_buttons())
+        self.window.maybe_wait_on_main(|w: &_| w.enabled_buttons())
     }
 
     /// Sets the window to minimized or back
@@ -1077,7 +1077,7 @@ impl Window {
     #[inline]
     pub fn is_minimized(&self) -> Option<bool> {
         let _span = tracing::debug_span!("winit::Window::is_minimized",).entered();
-        self.window.maybe_wait_on_main(|w| w.is_minimized())
+        self.window.maybe_wait_on_main(|w: &_| w.is_minimized())
     }
 
     /// Sets the window to maximized or back.
@@ -1099,7 +1099,7 @@ impl Window {
     #[inline]
     pub fn is_maximized(&self) -> bool {
         let _span = tracing::debug_span!("winit::Window::is_maximized",).entered();
-        self.window.maybe_wait_on_main(|w| w.is_maximized())
+        self.window.maybe_wait_on_main(|w: &_| w.is_maximized())
     }
 
     /// Sets the window to fullscreen or back.
@@ -1145,7 +1145,7 @@ impl Window {
     #[inline]
     pub fn fullscreen(&self) -> Option<Fullscreen> {
         let _span = tracing::debug_span!("winit::Window::fullscreen",).entered();
-        self.window.maybe_wait_on_main(|w| w.fullscreen().map(|f| f.into()))
+        self.window.maybe_wait_on_main(|w: &_| w.fullscreen().map(|f| f.into()))
     }
 
     /// Turn window decorations on or off.
@@ -1174,7 +1174,7 @@ impl Window {
     #[inline]
     pub fn is_decorated(&self) -> bool {
         let _span = tracing::debug_span!("winit::Window::is_decorated",).entered();
-        self.window.maybe_wait_on_main(|w| w.is_decorated())
+        self.window.maybe_wait_on_main(|w: &_| w.is_decorated())
     }
 
     /// Change the window level.
@@ -1325,7 +1325,7 @@ impl Window {
     #[inline]
     pub fn has_focus(&self) -> bool {
         let _span = tracing::debug_span!("winit::Window::has_focus",).entered();
-        self.window.maybe_wait_on_main(|w| w.has_focus())
+        self.window.maybe_wait_on_main(|w: &_| w.has_focus())
     }
 
     /// Requests user attention to the window, this has no effect if the application
@@ -1383,7 +1383,7 @@ impl Window {
     #[inline]
     pub fn theme(&self) -> Option<Theme> {
         let _span = tracing::debug_span!("winit::Window::theme",).entered();
-        self.window.maybe_wait_on_main(|w| w.theme())
+        self.window.maybe_wait_on_main(|w: &_| w.theme())
     }
 
     /// Prevents the window contents from being captured by other apps.
@@ -1409,7 +1409,7 @@ impl Window {
     #[inline]
     pub fn title(&self) -> String {
         let _span = tracing::debug_span!("winit::Window::title",).entered();
-        self.window.maybe_wait_on_main(|w| w.title())
+        self.window.maybe_wait_on_main(|w: &_| w.title())
     }
 }
 
@@ -1462,7 +1462,7 @@ impl Window {
             position = ?position
         )
         .entered();
-        self.window.maybe_wait_on_main(|w| w.set_cursor_position(position))
+        self.window.maybe_wait_on_main(|w: &_| w.set_cursor_position(position))
     }
 
     /// Set grabbing [mode][CursorGrabMode] on the cursor preventing it from leaving the window.
@@ -1487,7 +1487,7 @@ impl Window {
             mode = ?mode
         )
         .entered();
-        self.window.maybe_wait_on_main(|w| w.set_cursor_grab(mode))
+        self.window.maybe_wait_on_main(|w: &_| w.set_cursor_grab(mode))
     }
 
     /// Modifies the cursor's visibility.
@@ -1522,7 +1522,7 @@ impl Window {
     #[inline]
     pub fn drag_window(&self) -> Result<(), ExternalError> {
         let _span = tracing::debug_span!("winit::Window::drag_window",).entered();
-        self.window.maybe_wait_on_main(|w| w.drag_window())
+        self.window.maybe_wait_on_main(|w: &_| w.drag_window())
     }
 
     /// Resizes the window with the left mouse button until the button is released.
@@ -1541,7 +1541,7 @@ impl Window {
             direction = ?direction
         )
         .entered();
-        self.window.maybe_wait_on_main(|w| w.drag_resize_window(direction))
+        self.window.maybe_wait_on_main(|w: &_| w.drag_resize_window(direction))
     }
 
     /// Show [window menu] at a specified position .
@@ -1575,7 +1575,7 @@ impl Window {
     #[inline]
     pub fn set_cursor_hittest(&self, hittest: bool) -> Result<(), ExternalError> {
         let _span = tracing::debug_span!("winit::Window::set_cursor_hittest", hittest).entered();
-        self.window.maybe_wait_on_main(|w| w.set_cursor_hittest(hittest))
+        self.window.maybe_wait_on_main(|w: &_| w.set_cursor_hittest(hittest))
     }
 }
 
@@ -1587,7 +1587,7 @@ impl Window {
     #[inline]
     pub fn current_monitor(&self) -> Option<MonitorHandle> {
         let _span = tracing::debug_span!("winit::Window::current_monitor",).entered();
-        self.window.maybe_wait_on_main(|w| w.current_monitor().map(|inner| MonitorHandle { inner }))
+        self.window.maybe_wait_on_main(|w: &_| w.current_monitor().map(|inner| MonitorHandle { inner }))
     }
 
     /// Returns the list of all the monitors available on the system.
@@ -1599,7 +1599,7 @@ impl Window {
     #[inline]
     pub fn available_monitors(&self) -> impl Iterator<Item = MonitorHandle> {
         let _span = tracing::debug_span!("winit::Window::available_monitors",).entered();
-        self.window.maybe_wait_on_main(|w| {
+        self.window.maybe_wait_on_main(|w: &_| {
             w.available_monitors().into_iter().map(|inner| MonitorHandle { inner })
         })
     }
@@ -1618,7 +1618,7 @@ impl Window {
     #[inline]
     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
         let _span = tracing::debug_span!("winit::Window::primary_monitor",).entered();
-        self.window.maybe_wait_on_main(|w| w.primary_monitor().map(|inner| MonitorHandle { inner }))
+        self.window.maybe_wait_on_main(|w: &_| w.primary_monitor().map(|inner| MonitorHandle { inner }))
     }
 }
 
@@ -1658,7 +1658,7 @@ unsafe impl<T> Send for UnsafeSendWrapper<T> {}
 #[cfg(feature = "rwh_05")]
 unsafe impl rwh_05::HasRawWindowHandle for Window {
     fn raw_window_handle(&self) -> rwh_05::RawWindowHandle {
-        self.window.maybe_wait_on_main(|w| UnsafeSendWrapper(w.raw_window_handle_rwh_05())).0
+        self.window.maybe_wait_on_main(|w: &_| UnsafeSendWrapper(w.raw_window_handle_rwh_05())).0
     }
 }
 
@@ -1669,14 +1669,14 @@ unsafe impl rwh_05::HasRawDisplayHandle for Window {
     ///
     /// [`EventLoop`]: crate::event_loop::EventLoop
     fn raw_display_handle(&self) -> rwh_05::RawDisplayHandle {
-        self.window.maybe_wait_on_main(|w| UnsafeSendWrapper(w.raw_display_handle_rwh_05())).0
+        self.window.maybe_wait_on_main(|w: &_| UnsafeSendWrapper(w.raw_display_handle_rwh_05())).0
     }
 }
 
 #[cfg(feature = "rwh_04")]
 unsafe impl rwh_04::HasRawWindowHandle for Window {
     fn raw_window_handle(&self) -> rwh_04::RawWindowHandle {
-        self.window.maybe_wait_on_main(|w| UnsafeSendWrapper(w.raw_window_handle_rwh_04())).0
+        self.window.maybe_wait_on_main(|w: &_| UnsafeSendWrapper(w.raw_window_handle_rwh_04())).0
     }
 }
 
