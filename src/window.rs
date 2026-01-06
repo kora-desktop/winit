@@ -1587,7 +1587,8 @@ impl Window {
     #[inline]
     pub fn current_monitor(&self) -> Option<MonitorHandle> {
         let _span = tracing::debug_span!("winit::Window::current_monitor",).entered();
-        self.window.maybe_wait_on_main(|w: &_| w.current_monitor().map(|inner| MonitorHandle { inner }))
+        self.window
+            .maybe_wait_on_main(|w: &_| w.current_monitor().map(|inner| MonitorHandle { inner }))
     }
 
     /// Returns the list of all the monitors available on the system.
@@ -1618,7 +1619,8 @@ impl Window {
     #[inline]
     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
         let _span = tracing::debug_span!("winit::Window::primary_monitor",).entered();
-        self.window.maybe_wait_on_main(|w: &_| w.primary_monitor().map(|inner| MonitorHandle { inner }))
+        self.window
+            .maybe_wait_on_main(|w: &_| w.primary_monitor().map(|inner| MonitorHandle { inner }))
     }
 }
 
