@@ -52,7 +52,7 @@ impl Drop for Window {
             // video mode (generally this would be done on application exit, but
             // closing the window doesn't necessarily always mean application exit,
             // such as when there are multiple windows)
-            if let Some(Fullscreen::Exclusive(_)) = w.fullscreen().map(|f| f.into()) {
+            if let Some(Fullscreen::Exclusive(_)) = w.fullscreen().map(|f: platform_impl::Fullscreen| f.into()) {
                 w.set_fullscreen(None);
             }
         })
@@ -1131,7 +1131,7 @@ impl Window {
             fullscreen = ?fullscreen
         )
         .entered();
-        self.window.maybe_queue_on_main(move |w: &platform_impl::Window| w.set_fullscreen(fullscreen.map(|f| f.into())))
+        self.window.maybe_queue_on_main(move |w: &platform_impl::Window| w.set_fullscreen(fullscreen.map(|f: Fullscreen| f.into())))
     }
 
     /// Gets the window's current fullscreen state.
@@ -1145,7 +1145,7 @@ impl Window {
     #[inline]
     pub fn fullscreen(&self) -> Option<Fullscreen> {
         let _span = tracing::debug_span!("winit::Window::fullscreen",).entered();
-        self.window.maybe_wait_on_main(|w: &platform_impl::Window| w.fullscreen().map(|f| f.into()))
+        self.window.maybe_wait_on_main(|w: &platform_impl::Window| w.fullscreen().map(|f: platform_impl::Fullscreen| f.into()))
     }
 
     /// Turn window decorations on or off.
