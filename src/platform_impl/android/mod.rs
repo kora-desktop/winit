@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
+use android_activity::input::{
+    InputEvent, KeyAction, Keycode, MotionAction, TextInputState, TextSpan,
+};
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
@@ -19,6 +21,7 @@ use crate::error::EventLoopError;
 use crate::event::{self, Force, InnerSizeWriter, StartCause};
 use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
 use crate::platform::pump_events::PumpStatus;
+use crate::keyboard::{Key, KeyLocation, NamedKey};
 use crate::platform_impl::Fullscreen;
 use crate::window::{
     self, CursorGrabMode, CustomCursor, CustomCursorSource, ImePurpose, ResizeDirection, Theme,
@@ -143,6 +146,10 @@ pub struct EventLoop<T: 'static> {
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
+    /// What the soft keyboard's text already gave the app as commits.
+    ime_committed: String,
+    /// Whether the app is showing a preedit from the soft keyboard.
+    ime_preedit: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -192,6 +199,8 @@ impl<T: 'static> EventLoop<T> {
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
+            ime_committed: String::new(),
+            ime_preedit: false,
         })
     }
 
@@ -446,6 +455,14 @@ impl<T: 'static> EventLoop<T> {
                             &mut self.combining_accent,
                         );
 
+                        let logical_key = keycodes::to_logical(key_char, keycode);
+                        let text = match (&logical_key, state) {
+                            (Key::Character(text), event::ElementState::Pressed) => {
+                                Some(text.clone())
+                            },
+                            _ => None,
+                        };
+
                         let event = event::Event::WindowEvent {
                             window_id: window::WindowId(WindowId),
                             event: event::WindowEvent::KeyboardInput {
@@ -453,10 +470,10 @@ impl<T: 'static> EventLoop<T> {
                                 event: event::KeyEvent {
                                     state,
                                     physical_key: keycodes::to_physical_key(keycode),
-                                    logical_key: keycodes::to_logical(key_char, keycode),
+                                    logical_key,
                                     location: keycodes::to_location(keycode),
                                     repeat: key.repeat_count() > 0,
-                                    text: None,
+                                    text,
                                     platform_specific: KeyEventExtra {},
                                 },
                                 is_synthetic: false,
@@ -466,12 +483,118 @@ impl<T: 'static> EventLoop<T> {
                     },
                 }
             },
+            InputEvent::TextEvent(state) => self.handle_text_event(android_app, state, callback),
             _ => {
                 warn!("Unknown android_activity input event {event:?}")
             },
         }
 
         input_status
+    }
+
+    /// Turns the soft keyboard's text state into IME events.
+    ///
+    /// The keyboard edits its own copy of the text. Text outside the composing region is
+    /// committed once; text that the keyboard took back is sent as Backspace presses. Once
+    /// nothing is being composed, the keyboard's copy is cleared, so a Backspace on an empty
+    /// copy reaches the app as a key event.
+    fn handle_text_event<F>(
+        &mut self,
+        android_app: &AndroidApp,
+        state: &TextInputState,
+        callback: &mut F,
+    ) where
+        F: FnMut(event::Event<T>, &RootAEL),
+    {
+        let text = state.text.as_str();
+        let byte_at = |index: usize| {
+            text.char_indices().nth(index).map(|(byte, _)| byte).unwrap_or(text.len())
+        };
+        let compose = state
+            .compose_region
+            .map(|span| (span.start.min(span.end), span.start.max(span.end)))
+            .filter(|(start, end)| start < end)
+            .map(|(start, end)| (byte_at(start), byte_at(end)));
+
+        let (stable, preedit) = match compose {
+            Some((start, end)) => {
+                ([&text[..start], &text[end..]].concat(), Some((&text[start..end], start)))
+            },
+            None => (text.to_owned(), None),
+        };
+
+        let common = self
+            .ime_committed
+            .char_indices()
+            .zip(stable.chars())
+            .find(|((_, sent), new)| sent != new)
+            .map(|((byte, _), _)| byte)
+            .unwrap_or_else(|| self.ime_committed.len().min(stable.len()));
+        let removed = self.ime_committed[common..].chars().count();
+        let added = &stable[common..];
+
+        let window_id = window::WindowId(WindowId);
+        let mut events = Vec::new();
+        let mut send = |event| events.push(event);
+
+        if (removed > 0 || !added.is_empty()) && self.ime_preedit {
+            send(event::WindowEvent::Ime(event::Ime::Preedit(String::new(), None)));
+            self.ime_preedit = false;
+        }
+
+        for _ in 0..removed {
+            for state in [event::ElementState::Pressed, event::ElementState::Released] {
+                send(event::WindowEvent::KeyboardInput {
+                    device_id: event::DeviceId(DeviceId(0)),
+                    event: event::KeyEvent {
+                        state,
+                        physical_key: keycodes::to_physical_key(Keycode::Del),
+                        logical_key: Key::Named(NamedKey::Backspace),
+                        location: KeyLocation::Standard,
+                        repeat: false,
+                        text: None,
+                        platform_specific: KeyEventExtra {},
+                    },
+                    is_synthetic: true,
+                });
+            }
+        }
+
+        if !added.is_empty() {
+            send(event::WindowEvent::Ime(event::Ime::Commit(added.to_owned())));
+        }
+
+        match preedit {
+            Some((preedit, start)) => {
+                let cursor = byte_at(state.selection.end).clamp(start, start + preedit.len()) - start;
+                send(event::WindowEvent::Ime(event::Ime::Preedit(
+                    preedit.to_owned(),
+                    Some((cursor, cursor)),
+                )));
+                self.ime_preedit = true;
+                self.ime_committed = stable;
+            },
+            None => {
+                if self.ime_preedit {
+                    send(event::WindowEvent::Ime(event::Ime::Preedit(String::new(), None)));
+                    self.ime_preedit = false;
+                }
+
+                self.ime_committed.clear();
+
+                if !text.is_empty() {
+                    android_app.set_text_input_state(TextInputState {
+                        text: String::new(),
+                        selection: TextSpan { start: 0, end: 0 },
+                        compose_region: None,
+                    });
+                }
+            },
+        }
+
+        for event in events {
+            callback(event::Event::WindowEvent { window_id, event }, self.window_target());
+        }
     }
 
     pub fn run<F>(mut self, event_handler: F) -> Result<(), EventLoopError>
@@ -909,10 +1032,11 @@ impl Window {
     pub fn set_ime_cursor_area(&self, _position: Position, _size: Size) {}
 
     pub fn set_ime_allowed(&self, allowed: bool) {
+        // Explicit flags: an implicit hide leaves a keyboard the user opened on screen.
         if allowed {
-            self.app.show_soft_input(true);
+            self.app.show_soft_input(false);
         } else {
-            self.app.hide_soft_input(true);
+            self.app.hide_soft_input(false);
         }
     }
 
