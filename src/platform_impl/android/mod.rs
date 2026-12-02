@@ -528,7 +528,11 @@ impl<T: 'static> EventLoop<T> {
         if !IME_DISABLED.load(Ordering::Relaxed) {
             let compose = state.compose_region.map(|span| (span.start, span.end));
             let selection = (state.selection.start, state.selection.end);
-            edits.extend(IME.lock().unwrap().update_with_selection(&state.text, selection, compose));
+            edits.extend(IME.lock().unwrap().update_with_selection(
+                &state.text,
+                selection,
+                compose,
+            ));
         }
         debug!("soft keyboard text {state:?}: {edits:?}");
 
@@ -1238,9 +1242,12 @@ fn ime_events(edits: Vec<ime::ImeEdit>) -> Vec<event::WindowEvent> {
     let mut events = Vec::new();
     for edit in edits {
         match edit {
-            ime::ImeEdit::Delete { before, after } => events.push(event::WindowEvent::Ime(
-                event::Ime::DeleteSurrounding { before_bytes: before, after_bytes: after },
-            )),
+            ime::ImeEdit::Delete { before, after } => {
+                events.push(event::WindowEvent::Ime(event::Ime::DeleteSurrounding {
+                    before_bytes: before,
+                    after_bytes: after,
+                }))
+            },
             ime::ImeEdit::Select { cursor, anchor } => {
                 events.push(event::WindowEvent::Ime(event::Ime::Select { cursor, anchor }))
             },
