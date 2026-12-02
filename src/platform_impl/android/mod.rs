@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use android_activity::input::{
-    InputEvent, KeyAction, Keycode, MotionAction, TextInputState, TextSpan,
+    InputEvent, KeyAction, Keycode, MotionAction, TextInputAction, TextInputState, TextSpan,
 };
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
@@ -484,6 +484,17 @@ impl<T: 'static> EventLoop<T> {
                 }
             },
             InputEvent::TextEvent(state) => self.handle_text_event(android_app, state, callback),
+            InputEvent::TextAction(action) => {
+                let (keycode, key) = match action {
+                    TextInputAction::None => return input_status,
+                    TextInputAction::Next => (Keycode::Tab, NamedKey::Tab),
+                    _ => (Keycode::Enter, NamedKey::Enter),
+                };
+                let window_id = window::WindowId(WindowId);
+                for event in key_taps(keycode, key) {
+                    callback(event::Event::WindowEvent { window_id, event }, self.window_target());
+                }
+            },
             _ => {
                 warn!("Unknown android_activity input event {event:?}")
             },
@@ -543,21 +554,7 @@ impl<T: 'static> EventLoop<T> {
         }
 
         for _ in 0..removed {
-            for state in [event::ElementState::Pressed, event::ElementState::Released] {
-                send(event::WindowEvent::KeyboardInput {
-                    device_id: event::DeviceId(DeviceId(0)),
-                    event: event::KeyEvent {
-                        state,
-                        physical_key: keycodes::to_physical_key(Keycode::Del),
-                        logical_key: Key::Named(NamedKey::Backspace),
-                        location: KeyLocation::Standard,
-                        repeat: false,
-                        text: None,
-                        platform_specific: KeyEventExtra {},
-                    },
-                    is_synthetic: true,
-                });
-            }
+            key_taps(Keycode::Del, NamedKey::Backspace).for_each(&mut send);
         }
 
         if !added.is_empty() {
@@ -1256,4 +1253,24 @@ impl VideoModeHandle {
     pub fn monitor(&self) -> MonitorHandle {
         self.monitor.clone()
     }
+}
+
+/// A press and release of `key`, for what the soft keyboard sends as text edits or actions.
+fn key_taps(keycode: Keycode, key: NamedKey) -> impl Iterator<Item = event::WindowEvent> {
+    [event::ElementState::Pressed, event::ElementState::Released].into_iter().map(move |state| {
+        event::WindowEvent::KeyboardInput {
+            device_id: event::DeviceId(DeviceId(0)),
+            event: event::KeyEvent {
+                state,
+                physical_key: keycodes::to_physical_key(keycode),
+                logical_key: Key::Named(key),
+                location: KeyLocation::Standard,
+                repeat: false,
+                text: None,
+                platform_specific: KeyEventExtra {},
+            },
+            // Only key events made up on focus changes are synthetic, and apps drop those.
+            is_synthetic: false,
+        }
+    })
 }
