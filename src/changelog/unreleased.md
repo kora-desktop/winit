@@ -54,6 +54,8 @@ changelog entry.
   methods the text around the caret (`set_surrounding_text`), never for a password field.
 - On Wayland, add `PopupSettings::blur_style`, which sets a popup blur's radius, saturation,
   frosted tint and border (`org_kde_kwin_blur` versions 2 and 3).
+- On iOS, attach new windows to the connected scene, so an app that adopts the UIScene
+  lifecycle (which iOS 27 requires) shows its window.
 
 ### Fixed
 
