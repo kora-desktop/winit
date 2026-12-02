@@ -45,6 +45,8 @@ pub struct WinitViewState {
     /// The app's text around the cursor, which the keyboard reads and edits.
     field: RefCell<ImeText>,
     ime_cursor_area: Cell<CGRect>,
+    /// Set while the input delegate hears of a change the app made.
+    announcing: Cell<bool>,
     input_delegate: RefCell<Option<Retained<AnyObject>>>,
     tokenizer: RefCell<Option<Retained<AnyObject>>>,
 
@@ -483,6 +485,12 @@ declare_class!(
                 return;
             }
             drop(marked);
+            // Told of a selection the app made, the keyboard first accepts its pending correction
+            // and collapses the selection; the app's selection stands.
+            if self.ivars().announcing.get() {
+                trace_input!("kept the app's selection");
+                return;
+            }
             // The keyboard's cursor control, or the selection handles.
             let Some((anchor, cursor)) = range.map(TextRange::offsets) else { return };
             let (anchor, cursor) = (
@@ -704,6 +712,7 @@ impl WinitView {
             marked_text: RefCell::new(MarkedText::default()),
             field: RefCell::new(ImeText::new()),
             ime_cursor_area: Cell::new(CGRect::ZERO),
+            announcing: Cell::new(false),
             input_delegate: RefCell::new(None),
             tokenizer: RefCell::new(None),
 
@@ -928,19 +937,20 @@ impl WinitView {
     pub(crate) fn set_surrounding_text(&self, field: Field) {
         let text_before = self.ivars().field.borrow().field().text.clone();
         let changed = self.ivars().field.borrow_mut().surrounding(field).is_some();
-        // A text change makes UIKit collapse the selection, so a selection the app made
-        // (a long press, a handle) is announced as a selection change only.
+        // A selection the app made (a long press, a handle) is announced as a selection only.
         let text_changed = changed && self.ivars().field.borrow().field().text != text_before;
         let delegate = self.ivars().input_delegate.borrow().clone();
         trace_input!("surrounding text changed by the app: {changed}, text: {text_changed}");
         if let (true, Some(delegate)) = (changed, delegate) {
             unsafe {
+                self.ivars().announcing.set(true);
                 let _: () = msg_send![&delegate, selectionWillChange: self];
                 if text_changed {
                     let _: () = msg_send![&delegate, textWillChange: self];
                     let _: () = msg_send![&delegate, textDidChange: self];
                 }
                 let _: () = msg_send![&delegate, selectionDidChange: self];
+                self.ivars().announcing.set(false);
             }
         }
     }
