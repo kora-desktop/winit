@@ -165,6 +165,13 @@ impl Default for PlatformSpecificEventLoopAttributes {
     }
 }
 
+impl<T: 'static> Drop for EventLoop<T> {
+    fn drop(&mut self) {
+        // A recreated activity runs `android_main` again in the same process.
+        crate::event_loop::EventLoopBuilder::<()>::allow_event_loop_recreation();
+    }
+}
+
 impl<T: 'static> EventLoop<T> {
     pub(crate) fn new(
         attributes: &PlatformSpecificEventLoopAttributes,
@@ -297,9 +304,11 @@ impl<T: 'static> EventLoop<T> {
                     warn!("TODO: forward onStop notification to application");
                 },
                 MainEvent::Destroy => {
-                    // XXX: maybe exit mainloop to drop things before being
-                    // killed by the OS?
-                    warn!("TODO: forward onDestroy notification to application");
+                    // The activity's onDestroy waits for `android_main` to return, so a
+                    // running loop would hang its UI thread into an ANR. A recreated
+                    // activity calls `android_main` again with a new loop.
+                    debug!("App destroyed - exiting the event loop");
+                    self.window_target.p.exit();
                 },
                 // The safe area moved; apps read it again on resize, as in later winit.
                 MainEvent::InsetsChanged { .. } => resized = true,
