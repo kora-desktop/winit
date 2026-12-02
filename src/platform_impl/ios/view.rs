@@ -1,21 +1,25 @@
 #![allow(clippy::unnecessary_cast)]
 use std::cell::{Cell, RefCell};
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_foundation::{
-    CGFloat, CGPoint, CGRect, CGSize, MainThreadMarker, NSArray, NSObject, NSRange, NSSet, NSString,
+    CGFloat, CGPoint, CGRect, CGSize, MainThreadMarker, NSArray, NSNotification,
+    NSNotificationCenter, NSObject, NSRange, NSSet, NSString, NSValue,
 };
 use objc2_ui_kit::{
-    UICoordinateSpace, UIEvent, UIForceTouchCapability, UIGestureRecognizer,
-    UIGestureRecognizerDelegate, UIGestureRecognizerState, UIKeyInput, UIPanGestureRecognizer,
+    NSValueUIGeometryExtensions, UICoordinateSpace, UIEvent, UIForceTouchCapability,
+    UIGestureRecognizer, UIGestureRecognizerDelegate, UIGestureRecognizerState, UIKeyInput,
+    UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
+    UIKeyboardWillHideNotification, UIKeyboardWillShowNotification, UIPanGestureRecognizer,
     UIPinchGestureRecognizer, UIResponder, UIRotationGestureRecognizer, UITapGestureRecognizer,
     UITextInput, UITextInputTraits, UITextPosition, UITextRange, UITouch, UITouchPhase,
     UITouchType, UITraitEnvironment, UIView,
 };
 
 use super::app_state::{self, EventWrapper};
+use super::notification_center::{create_observer, Observers};
 use super::text_input::{MarkedText, TextPosition, TextRange};
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalPosition;
@@ -40,6 +44,10 @@ pub struct WinitViewState {
     ime_cursor_area: Cell<CGRect>,
     input_delegate: RefCell<Option<Retained<AnyObject>>>,
     tokenizer: RefCell<Option<Retained<AnyObject>>>,
+
+    // The soft keyboard's frame in screen space while it is shown.
+    keyboard_frame: Cell<Option<CGRect>>,
+    keyboard_observers: RefCell<Option<Observers>>,
 }
 
 declare_class!(
@@ -610,16 +618,52 @@ impl WinitView {
             ime_cursor_area: Cell::new(CGRect::ZERO),
             input_delegate: RefCell::new(None),
             tokenizer: RefCell::new(None),
+
+            keyboard_frame: Cell::new(None),
+            keyboard_observers: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send_id![super(this), initWithFrame: frame] };
 
         this.setMultipleTouchEnabled(true);
+        this.observe_keyboard();
 
         if let Some(scale_factor) = window_attributes.platform_specific.scale_factor {
             this.setContentScaleFactor(scale_factor as _);
         }
 
         this
+    }
+
+    /// The soft keyboard's frame in screen space, while it is shown.
+    pub(crate) fn keyboard_frame(&self) -> Option<CGRect> {
+        self.ivars().keyboard_frame.get()
+    }
+
+    fn observe_keyboard(&self) {
+        let center = unsafe { NSNotificationCenter::defaultCenter() };
+        let names = unsafe {
+            [
+                (UIKeyboardWillShowNotification, false),
+                (UIKeyboardWillChangeFrameNotification, false),
+                (UIKeyboardWillHideNotification, true),
+            ]
+        };
+        let observers = names
+            .into_iter()
+            .map(|(name, hides)| {
+                let view = Weak::new(self);
+                create_observer(&center, name, move |notification| {
+                    let Some(view) = view.load() else { return };
+                    let frame = if hides { None } else { keyboard_end_frame(notification) };
+                    view.ivars().keyboard_frame.set(frame);
+                    // `layoutSubviews` then reports `Resized`, after which `Window::safe_area`
+                    // counts the keyboard.
+                    // SAFETY: plain UIView call on the main thread, with no arguments.
+                    unsafe { view.setNeedsLayout() };
+                })
+            })
+            .collect();
+        *self.ivars().keyboard_observers.borrow_mut() = Some(Observers(observers));
     }
 
     fn window(&self) -> Option<Retained<WinitUIWindow>> {
@@ -909,4 +953,18 @@ impl WinitView {
 /// Whether a `UITextLayoutDirection` points back in the text (left or up).
 fn is_backward(direction: isize) -> bool {
     direction == 3 || direction == 4
+}
+
+/// The frame a keyboard notification says the keyboard ends at, in screen space.
+fn keyboard_end_frame(notification: &NSNotification) -> Option<CGRect> {
+    let info = unsafe { notification.userInfo() }?;
+    let key: &AnyObject = unsafe { UIKeyboardFrameEndUserInfoKey };
+    let value = unsafe { info.objectForKey(key) }?;
+    let is_value: bool = unsafe { msg_send![&*value, isKindOfClass: NSValue::class()] };
+    if !is_value {
+        return None;
+    }
+    // SAFETY: checked to be an `NSValue` just above.
+    let value: Retained<NSValue> = unsafe { Retained::cast(value) };
+    Some(unsafe { value.CGRectValue() })
 }
