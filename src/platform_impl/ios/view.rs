@@ -354,20 +354,6 @@ declare_class!(
             app_state::handle_nonuser_event(mtm, gesture_event);
         }
 
-        // Shows which optional text input methods UIKit looks for.
-        #[method(respondsToSelector:)]
-        fn responds_to_selector(&self, selector: objc2::runtime::Sel) -> bool {
-            let responds: bool = unsafe { msg_send![super(self), respondsToSelector: selector] };
-            let name = selector.name();
-            if ["ext", "orrect", "eplace", "nsert", "Suggest", "suggest", "lternative", "ange"]
-                .iter()
-                .any(|part| name.contains(part))
-            {
-                trace_input!("respondsToSelector {name} {responds}");
-            }
-            responds
-        }
-
         #[method(canBecomeFirstResponder)]
         fn can_become_first_responder(&self) -> bool {
             true
