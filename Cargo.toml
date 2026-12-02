@@ -187,6 +187,7 @@ features = [
     "block2",
     "dispatch",
     "NSArray",
+    "NSRange",
     "NSEnumerator",
     "NSGeometry",
     "NSObjCRuntime",
