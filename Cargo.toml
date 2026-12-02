@@ -187,15 +187,18 @@ features = [
     "block2",
     "dispatch",
     "NSArray",
+    "NSDictionary",
     "NSRange",
     "NSEnumerator",
     "NSGeometry",
+    "NSNotification",
     "NSObjCRuntime",
     "NSOperation",
     "NSString",
     "NSProcessInfo",
     "NSThread",
     "NSSet",
+    "NSValue",
 ]
 
 [target.'cfg(target_os = "ios")'.dependencies.objc2-ui-kit]
