@@ -194,13 +194,12 @@ impl Inner {
         let frame = self.screen_frame();
         let safe = self.safe_area_screen_space();
         let scale_factor = self.scale_factor();
-        let to_physical = |logical: CGFloat| (logical.max(0.0) as f64 * scale_factor).round() as u32;
+        let to_physical =
+            |logical: CGFloat| (logical.max(0.0) as f64 * scale_factor).round() as u32;
         PhysicalInsets::new(
             to_physical(safe.origin.y - frame.origin.y),
             to_physical(safe.origin.x - frame.origin.x),
-            to_physical(
-                (frame.origin.y + frame.size.height) - (safe.origin.y + safe.size.height),
-            ),
+            to_physical((frame.origin.y + frame.size.height) - (safe.origin.y + safe.size.height)),
             to_physical((frame.origin.x + frame.size.width) - (safe.origin.x + safe.size.width)),
         )
     }
