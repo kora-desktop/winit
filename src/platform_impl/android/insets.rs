@@ -1,69 +1,82 @@
 //! Reads the window insets from the activity through JNI; android-activity has no API for them.
 use android_activity::AndroidApp;
+use jni::errors::Result;
 use jni::objects::{JObject, JValue};
-use jni::{JNIEnv, JavaVM};
+use jni::strings::JNIStr;
+use jni::{jni_sig, jni_str, Env, JavaVM};
 
 use crate::platform::android::Insets;
 
 pub(crate) fn read(app: &AndroidApp) -> Option<Insets> {
-    // SAFETY: android-activity keeps the VM and the activity alive while `app` exists.
-    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.ok()?;
-    let mut env = vm.attach_current_thread().ok()?;
-    // SAFETY: a global reference owned by android-activity; never deleted here.
-    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+    // SAFETY: android-activity keeps the VM alive while `app` exists.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity = app.activity_as_ptr() as jni::sys::jobject;
+    let sdk = app.config().sdk_version();
 
-    let insets = query(&mut env, &activity, app.config().sdk_version());
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
-    }
-    std::mem::forget(activity);
-    insets
+    // A Java exception comes back as an error, already caught.
+    vm.attach_current_thread(|env| -> Result<Insets> {
+        // SAFETY: a global reference android-activity owns and keeps alive with `app`; a cast
+        // never deletes it.
+        let activity = unsafe { env.as_cast_raw::<JObject>(&activity)? };
+        query(env, &activity, sdk)
+    })
+    .ok()
 }
 
-fn query(env: &mut JNIEnv<'_>, activity: &JObject<'_>, sdk: i32) -> Option<Insets> {
-    let window = env.call_method(activity, "getWindow", "()Landroid/view/Window;", &[]).ok()?.l().ok()?;
-    let decor = env.call_method(&window, "getDecorView", "()Landroid/view/View;", &[]).ok()?.l().ok()?;
+fn query(env: &mut Env<'_>, activity: &JObject<'_>, sdk: i32) -> Result<Insets> {
+    let window = env
+        .call_method(activity, jni_str!("getWindow"), jni_sig!("()Landroid/view/Window;"), &[])?
+        .l()?;
+    let decor = env
+        .call_method(&window, jni_str!("getDecorView"), jni_sig!("()Landroid/view/View;"), &[])?
+        .l()?;
     let insets = env
-        .call_method(&decor, "getRootWindowInsets", "()Landroid/view/WindowInsets;", &[])
-        .ok()?
-        .l()
-        .ok()?;
+        .call_method(
+            &decor,
+            jni_str!("getRootWindowInsets"),
+            jni_sig!("()Landroid/view/WindowInsets;"),
+            &[],
+        )?
+        .l()?;
     if insets.is_null() {
-        return None;
+        return Ok(Insets::default());
     }
 
-    let int = |env: &mut JNIEnv<'_>, object: &JObject<'_>, name: &str, getter: bool| -> Option<u32> {
-        let value = if getter {
-            env.call_method(object, name, "()I", &[]).ok()?.i().ok()?
-        } else {
-            env.get_field(object, name, "I").ok()?.i().ok()?
-        };
-        Some(value.max(0) as u32)
-    };
-
     if sdk < 30 {
-        return Some(Insets {
-            left: int(env, &insets, "getSystemWindowInsetLeft", true)?,
-            top: int(env, &insets, "getSystemWindowInsetTop", true)?,
-            right: int(env, &insets, "getSystemWindowInsetRight", true)?,
-            bottom: int(env, &insets, "getSystemWindowInsetBottom", true)?,
+        return Ok(Insets {
+            left: getter(env, &insets, jni_str!("getSystemWindowInsetLeft"))?,
+            top: getter(env, &insets, jni_str!("getSystemWindowInsetTop"))?,
+            right: getter(env, &insets, jni_str!("getSystemWindowInsetRight"))?,
+            bottom: getter(env, &insets, jni_str!("getSystemWindowInsetBottom"))?,
         });
     }
 
-    let mut types = 0;
-    for kind in ["systemBars", "displayCutout", "ime"] {
-        types |= env.call_static_method("android/view/WindowInsets$Type", kind, "()I", &[]).ok()?.i().ok()?;
+    let types = jni_str!("android/view/WindowInsets$Type");
+    let mut mask = 0;
+    for kind in [jni_str!("systemBars"), jni_str!("displayCutout"), jni_str!("ime")] {
+        mask |= env.call_static_method(types, kind, jni_sig!("()I"), &[])?.i()?;
     }
     let edges = env
-        .call_method(&insets, "getInsets", "(I)Landroid/graphics/Insets;", &[JValue::Int(types)])
-        .ok()?
-        .l()
-        .ok()?;
+        .call_method(
+            &insets,
+            jni_str!("getInsets"),
+            jni_sig!("(I)Landroid/graphics/Insets;"),
+            &[JValue::Int(mask)],
+        )?
+        .l()?;
 
-    Some(Insets {
-        left: int(env, &edges, "left", false)?,
-        top: int(env, &edges, "top", false)?,
-        right: int(env, &edges, "right", false)?,
-        bottom: int(env, &edges, "bottom", false)?,
+    Ok(Insets {
+        left: field(env, &edges, jni_str!("left"))?,
+        top: field(env, &edges, jni_str!("top"))?,
+        right: field(env, &edges, jni_str!("right"))?,
+        bottom: field(env, &edges, jni_str!("bottom"))?,
     })
+}
+
+fn getter(env: &mut Env<'_>, object: &JObject<'_>, name: &JNIStr) -> Result<u32> {
+    Ok(env.call_method(object, name, jni_sig!("()I"), &[])?.i()?.max(0) as u32)
+}
+
+fn field(env: &mut Env<'_>, object: &JObject<'_>, name: &JNIStr) -> Result<u32> {
+    Ok(env.get_field(object, name, jni_sig!("I"))?.i()?.max(0) as u32)
 }
