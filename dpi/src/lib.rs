@@ -1175,3 +1175,22 @@ mod tests {
         is_partial_eq::<Position>();
     }
 }
+
+/// Distances from each edge of a surface, in physical pixels.
+///
+/// Used for the part of a surface that system UI such as a notch or a home indicator covers.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Default, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct PhysicalInsets<P> {
+    pub top: P,
+    pub left: P,
+    pub bottom: P,
+    pub right: P,
+}
+
+impl<P> PhysicalInsets<P> {
+    #[inline]
+    pub const fn new(top: P, left: P, bottom: P, right: P) -> Self {
+        PhysicalInsets { top, left, bottom, right }
+    }
+}
