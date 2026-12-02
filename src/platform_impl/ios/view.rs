@@ -415,8 +415,7 @@ declare_class!(
         fn select_all(&self, _sender: Option<&AnyObject>) {
             trace_input!("selectAll");
             let len = self.ivars().field.borrow().field().text.len();
-            let edits = self.ivars().field.borrow_mut().select(len, 0);
-            self.send_edits(edits);
+            self.select_announced(len, 0);
         }
 
         // Selects the word at the caret.
@@ -427,8 +426,7 @@ declare_class!(
             let document = self.document();
             let (start, end) = TextRange::offsets(&range);
             let (start, end) = (document.field_byte(start as usize), document.field_byte(end as usize));
-            let edits = self.ivars().field.borrow_mut().select(end, start);
-            self.send_edits(edits);
+            self.select_announced(end, start);
         }
     }
 
@@ -1184,6 +1182,29 @@ impl WinitView {
         [1isize, 0].into_iter().find_map(|direction| unsafe {
             msg_send_id![&tokenizer, rangeEnclosingPosition: &*caret, withGranularity: 1isize, inDirection: direction]
         })
+    }
+
+    /// Moves the selection for a menu action (Select All, Select) and tells UIKit's input
+    /// delegate. UIKit keeps drawing its highlight and handles on the old range otherwise: the
+    /// app echoes the change back as the field already held, so nothing else announces it.
+    fn select_announced(&self, cursor: usize, anchor: usize) {
+        let delegate = self.ivars().input_delegate.borrow().clone();
+        let Some(delegate) = delegate else {
+            let edits = self.ivars().field.borrow_mut().select(cursor, anchor);
+            self.send_edits(edits);
+            return;
+        };
+        unsafe {
+            self.ivars().announcing.set(true);
+            let _: () = msg_send![&delegate, selectionWillChange: self];
+        }
+        let edits = self.ivars().field.borrow_mut().select(cursor, anchor);
+        unsafe {
+            let _: () = msg_send![&delegate, selectionDidChange: self];
+            self.ivars().announcing.set(false);
+        }
+        trace_input!("announced the menu's selection: {}", !edits.is_empty());
+        self.send_edits(edits);
     }
 
     fn send_edits(&self, edits: Vec<ImeEdit>) {
