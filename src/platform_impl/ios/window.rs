@@ -18,7 +18,9 @@ use super::app_state::EventWrapper;
 use super::view::WinitView;
 use super::view_controller::WinitViewController;
 use crate::cursor::Cursor;
-use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size};
+use crate::dpi::{
+    LogicalPosition, LogicalSize, PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size,
+};
 use crate::error::{ExternalError, NotSupportedError, OsError as RootOsError};
 use crate::event::{Event, WindowEvent};
 use crate::icon::Icon;
@@ -156,9 +158,9 @@ impl Inner {
     pub fn pre_present_notify(&self) {}
 
     pub fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
-        let safe_area = self.safe_area_screen_space();
+        let screen_frame = self.screen_frame();
         let position =
-            LogicalPosition { x: safe_area.origin.x as f64, y: safe_area.origin.y as f64 };
+            LogicalPosition { x: screen_frame.origin.x as f64, y: screen_frame.origin.y as f64 };
         let scale_factor = self.scale_factor();
         Ok(position.to_physical(scale_factor))
     }
@@ -183,14 +185,23 @@ impl Inner {
         self.window.setBounds(bounds);
     }
 
+    // The whole view, which the drawing surface covers; `safe_area` says what is left visible.
     pub fn inner_size(&self) -> PhysicalSize<u32> {
+        self.outer_size()
+    }
+
+    pub fn safe_area(&self) -> PhysicalInsets<u32> {
+        let frame = self.screen_frame();
+        let safe = self.safe_area_screen_space();
         let scale_factor = self.scale_factor();
-        let safe_area = self.safe_area_screen_space();
-        let size = LogicalSize {
-            width: safe_area.size.width as f64,
-            height: safe_area.size.height as f64,
-        };
-        size.to_physical(scale_factor)
+        let to_physical =
+            |logical: CGFloat| (logical.max(0.0) as f64 * scale_factor).round() as u32;
+        PhysicalInsets::new(
+            to_physical(safe.origin.y - frame.origin.y),
+            to_physical(safe.origin.x - frame.origin.x),
+            to_physical((frame.origin.y + frame.size.height) - (safe.origin.y + safe.size.height)),
+            to_physical((frame.origin.x + frame.size.width) - (safe.origin.x + safe.size.width)),
+        )
     }
 
     pub fn outer_size(&self) -> PhysicalSize<u32> {
@@ -508,17 +519,11 @@ impl Window {
 
         let screen_bounds = screen.bounds();
 
-        let frame = match window_attributes.inner_size {
-            Some(dim) => {
-                let scale_factor = screen.scale();
-                let size = dim.to_logical::<f64>(scale_factor as f64);
-                CGRect {
-                    origin: screen_bounds.origin,
-                    size: CGSize { width: size.width as _, height: size.height as _ },
-                }
-            },
-            None => screen_bounds,
-        };
+        // An iOS window fills the screen; toolkits ask for a desktop default size.
+        if window_attributes.inner_size.is_some() {
+            warn!("`WindowAttributes::inner_size` is ignored on iOS");
+        }
+        let frame = screen_bounds;
 
         let view = WinitView::new(mtm, &window_attributes, frame);
 

@@ -820,11 +820,10 @@ impl Window {
     ///
     /// ## Platform-specific
     ///
-    /// - **iOS:** Can only be called on the main thread. Returns the `PhysicalSize` of the window's
-    ///   [safe area] in screen space coordinates.
+    /// - **iOS:** Can only be called on the main thread. Returns the `PhysicalSize` of the whole
+    ///   view in screen space coordinates; [`Window::safe_area`] gives the part left uncovered.
     /// - **Web:** Returns the size of the canvas element. Doesn't account for CSS [`transform`].
     ///
-    /// [safe area]: https://developer.apple.com/documentation/uikit/uiview/2891103-safeareainsets?language=objc
     /// [`transform`]: https://developer.mozilla.org/en-US/docs/Web/CSS/transform
     #[inline]
     pub fn inner_size(&self) -> PhysicalSize<u32> {
@@ -841,20 +840,22 @@ impl Window {
     ///
     /// ## Platform-specific
     ///
+    /// - **iOS:** Can only be called on the main thread. The view's [safe area].
     /// - **Android:** System bars, display cutouts and the soft keyboard.
     /// - **Others:** Always zero.
     ///
+    /// [safe area]: https://developer.apple.com/documentation/uikit/uiview/2891103-safeareainsets?language=objc
     /// [`WindowEvent::Resized`]: crate::event::WindowEvent::Resized
     #[inline]
     pub fn safe_area(&self) -> PhysicalInsets<u32> {
         let _span = tracing::debug_span!("winit::Window::safe_area",).entered();
 
-        #[cfg(android_platform)]
+        #[cfg(any(ios_platform, android_platform))]
         {
             let insets = self.window.maybe_wait_on_main(|w| w.safe_area());
             PhysicalInsets::new(insets.top, insets.left, insets.bottom, insets.right)
         }
-        #[cfg(not(android_platform))]
+        #[cfg(not(any(ios_platform, android_platform)))]
         {
             PhysicalInsets::default()
         }
