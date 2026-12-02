@@ -3,10 +3,10 @@ use crate::window::Fullscreen as RootFullscreen;
 
 #[cfg(android_platform)]
 mod android;
-// The soft keyboard text logic needs nothing from Android, so its tests run on any host.
-#[cfg(any(android_platform, test))]
+// The soft keyboard text logic needs nothing from the platform, so its tests run on any host.
+#[cfg(any(android_platform, ios_platform, test))]
 #[path = "android/ime.rs"]
-mod android_ime;
+mod ime_text;
 #[cfg(ios_platform)]
 mod ios;
 #[cfg(any(x11_platform, wayland_platform))]
