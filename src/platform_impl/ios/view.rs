@@ -109,6 +109,7 @@ declare_class!(
         fn safe_area_insets_did_change(&self) {
             let _: () = unsafe { msg_send![super(self), safeAreaInsetsDidChange] };
             // `layoutSubviews` then reports `Resized`, after which `Window::safe_area` is current.
+            // SAFETY: plain UIView call on the main thread, with no arguments.
             unsafe { self.setNeedsLayout() };
         }
 
