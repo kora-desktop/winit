@@ -338,10 +338,13 @@ mod tests {
         state.event(Event::Invoke { id: "slate.zoom-in".into(), generation: 1, serial: 7 });
         state.event(Event::Invoke { id: "slate.zoom-in".into(), generation: 2, serial: 8 });
         state.event(Event::RecentSelected { id: "doc".into(), generation: 2, serial: 9 });
-        assert_eq!(state.events, vec![
-            AppCommandRequest::Invoke("slate.zoom-in".into()),
-            AppCommandRequest::OpenRecent("doc".into()),
-        ]);
+        assert_eq!(
+            state.events,
+            vec![
+                AppCommandRequest::Invoke("slate.zoom-in".into()),
+                AppCommandRequest::OpenRecent("doc".into()),
+            ]
+        );
         state.event(Event::Closed);
         state.event(Event::Invoke { id: "slate.zoom-in".into(), generation: 2, serial: 10 });
         assert_eq!(state.events.len(), 2);

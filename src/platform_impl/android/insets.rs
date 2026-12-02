@@ -57,9 +57,12 @@ fn query(env: &mut Env<'_>, activity: &JObject<'_>, sdk: i32) -> Result<Insets> 
         mask |= env.call_static_method(types, kind, jni_sig!("()I"), &[])?.i()?;
     }
     let edges = env
-        .call_method(&insets, jni_str!("getInsets"), jni_sig!("(I)Landroid/graphics/Insets;"), &[
-            JValue::Int(mask),
-        ])?
+        .call_method(
+            &insets,
+            jni_str!("getInsets"),
+            jni_sig!("(I)Landroid/graphics/Insets;"),
+            &[JValue::Int(mask)],
+        )?
         .l()?;
 
     Ok(Insets {
