@@ -258,21 +258,18 @@ mod tests {
     #[test]
     fn a_selection_has_a_rectangle_per_line() {
         let layout = two_lines();
-        assert_eq!(
-            layout.selection_rects(1, 4),
-            vec![
-                SelectionRect {
-                    rect: rect(10.0, 100.0, 10.0, 20.0),
-                    contains_start: true,
-                    contains_end: false,
-                },
-                SelectionRect {
-                    rect: rect(0.0, 120.0, 10.0, 20.0),
-                    contains_start: false,
-                    contains_end: true,
-                },
-            ]
-        );
+        assert_eq!(layout.selection_rects(1, 4), vec![
+            SelectionRect {
+                rect: rect(10.0, 100.0, 10.0, 20.0),
+                contains_start: true,
+                contains_end: false,
+            },
+            SelectionRect {
+                rect: rect(0.0, 120.0, 10.0, 20.0),
+                contains_start: false,
+                contains_end: true,
+            },
+        ]);
         assert_eq!(layout.selection_rects(4, 1).len(), 2);
         assert!(layout.selection_rects(2, 2).is_empty());
     }

@@ -323,15 +323,17 @@ mod tests {
 
     #[test]
     fn short_text_is_sent_whole_with_offsets_on_character_boundaries() {
-        assert_eq!(
-            fitted("Find", 4, 4),
-            SurroundingText { text: "Find".into(), cursor: 4, anchor: 4 }
-        );
+        assert_eq!(fitted("Find", 4, 4), SurroundingText {
+            text: "Find".into(),
+            cursor: 4,
+            anchor: 4
+        });
         // Inside "é" (bytes 3..5): both offsets fall back to its start; past the end, to the end.
-        assert_eq!(
-            fitted("café", 4, 99),
-            SurroundingText { text: "café".into(), cursor: 3, anchor: 5 }
-        );
+        assert_eq!(fitted("café", 4, 99), SurroundingText {
+            text: "café".into(),
+            cursor: 3,
+            anchor: 5
+        });
     }
 
     #[test]

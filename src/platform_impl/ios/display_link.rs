@@ -1,6 +1,8 @@
 //! Paces `RedrawRequested` with a `CADisplayLink`, so frames start on the display's vsync and at
 //! its full rate. On ProMotion iPhones the rate goes above 60 Hz only when the app's Info.plist
 //! sets `CADisableMinimumFrameDurationOnPhone`.
+use std::cell::Cell;
+
 use core_foundation::runloop::kCFRunLoopCommonModes;
 use objc2::encode::{Encode, Encoding};
 use objc2::rc::Retained;
@@ -12,6 +14,12 @@ use objc2_foundation::{MainThreadMarker, NSInteger};
 use objc2_ui_kit::UIScreen;
 
 use super::app_state;
+
+macro_rules! debug {
+    ($($arg:tt)*) => {
+        tracing::debug!(target: "winit::ios::display_link", $($arg)*)
+    };
+}
 
 #[link(name = "QuartzCore", kind = "framework")]
 extern "C" {}
@@ -41,8 +49,9 @@ declare_class!(
 
     unsafe impl Target {
         #[method(tick:)]
-        fn tick(&self, _link: &AnyObject) {
-            app_state::display_link_fired(MainThreadMarker::from(self));
+        fn tick(&self, link: &AnyObject) {
+            let timestamp: f64 = unsafe { msg_send![link, timestamp] };
+            app_state::display_link_fired(MainThreadMarker::from(self), timestamp);
         }
     }
 );
@@ -50,6 +59,9 @@ declare_class!(
 pub(crate) struct DisplayLink {
     link: Retained<AnyObject>,
     _target: Retained<Target>,
+    /// The first vsync timestamp and the number of vsyncs since the link last resumed.
+    run: Cell<Option<(f64, u32)>>,
+    last: Cell<f64>,
 }
 
 impl DisplayLink {
@@ -67,8 +79,14 @@ impl DisplayLink {
         if has_range.as_bool() {
             let range = FrameRateRange { minimum: max, maximum: max, preferred: max };
             let () = unsafe { msg_send![&link, setPreferredFrameRateRange: range] };
+            let set: FrameRateRange = unsafe { msg_send![&link, preferredFrameRateRange] };
+            debug!(
+                "preferredFrameRateRange {} to {}, preferred {}, screen maximum {max}",
+                set.minimum, set.maximum, set.preferred
+            );
         } else {
             let () = unsafe { msg_send![&link, setPreferredFramesPerSecond: max as NSInteger] };
+            debug!("preferredFramesPerSecond {max}, screen maximum {max}");
         }
 
         unsafe {
@@ -77,10 +95,23 @@ impl DisplayLink {
             let () = msg_send![&link, addToRunLoop: run_loop, forMode: mode];
         }
 
-        Self { link, _target: target }
+        Self { link, _target: target, run: Cell::new(None), last: Cell::new(0.0) }
+    }
+
+    pub(crate) fn tick(&self, timestamp: f64) {
+        let (first, ticks) = self.run.get().unwrap_or((timestamp, 0));
+        self.run.set(Some((first, ticks + 1)));
+        self.last.set(timestamp);
     }
 
     pub(crate) fn set_paused(&self, paused: bool) {
+        if paused {
+            if let Some((first, ticks)) = self.run.take() {
+                // The vsync that found nothing to draw ends the run, so it does not count.
+                let seconds = self.last.get() - first;
+                debug!("paused after {} vsyncs in {seconds:.3} s", ticks.saturating_sub(1));
+            }
+        }
         let () = unsafe { msg_send![&self.link, setPaused: Bool::new(paused)] };
     }
 }

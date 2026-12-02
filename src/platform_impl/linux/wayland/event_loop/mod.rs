@@ -288,14 +288,10 @@ impl<T: 'static> EventLoop<T> {
             // once we have a protocol error, we could get stuck retrying...
             if let Err(err) = self.connection.flush() {
                 use sctk::reexports::client::backend::WaylandError as BackendError;
-                tracing::error!(
-                    "Wayland flush error: {:?} (kind={:?})",
-                    err,
-                    match &err {
-                        BackendError::Io(e) => Some(e.kind()),
-                        _ => None,
-                    }
-                );
+                tracing::error!("Wayland flush error: {:?} (kind={:?})", err, match &err {
+                    BackendError::Io(e) => Some(e.kind()),
+                    _ => None,
+                });
                 match err {
                     // BrokenPipe (EPIPE) can occur transiently during rapid
                     // window state transitions (e.g. maximize/unmaximize).
