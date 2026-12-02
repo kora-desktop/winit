@@ -2,20 +2,25 @@
 use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
-use objc2_foundation::{CGFloat, CGPoint, CGRect, MainThreadMarker, NSObject, NSSet, NSString};
+use objc2_foundation::{
+    CGFloat, CGPoint, CGRect, CGSize, MainThreadMarker, NSArray, NSObject, NSRange, NSSet,
+    NSString,
+};
 use objc2_ui_kit::{
     UICoordinateSpace, UIEvent, UIForceTouchCapability, UIGestureRecognizer,
     UIGestureRecognizerDelegate, UIGestureRecognizerState, UIKeyInput, UIPanGestureRecognizer,
     UIPinchGestureRecognizer, UIResponder, UIRotationGestureRecognizer, UITapGestureRecognizer,
-    UITextInputTraits, UITouch, UITouchPhase, UITouchType, UITraitEnvironment, UIView,
+    UITextInput, UITextInputTraits, UITextPosition, UITextRange, UITouch, UITouchPhase,
+    UITouchType, UITraitEnvironment, UIView,
 };
 
 use super::app_state::{self, EventWrapper};
+use super::text_input::{MarkedText, TextPosition, TextRange};
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalPosition;
-use crate::event::{ElementState, Event, Force, KeyEvent, Touch, TouchPhase, WindowEvent};
+use crate::event::{ElementState, Event, Force, Ime, KeyEvent, Touch, TouchPhase, WindowEvent};
 use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKeyCode, PhysicalKey};
 use crate::platform_impl::platform::DEVICE_ID;
 use crate::platform_impl::KeyEventExtra;
@@ -31,6 +36,11 @@ pub struct WinitViewState {
     rotation_last_delta: Cell<CGFloat>,
     pinch_last_delta: Cell<CGFloat>,
     pan_last_delta: Cell<CGPoint>,
+
+    marked_text: RefCell<MarkedText>,
+    ime_cursor_area: Cell<CGRect>,
+    input_delegate: RefCell<Option<Retained<AnyObject>>>,
+    tokenizer: RefCell<Option<Retained<AnyObject>>>,
 }
 
 declare_class!(
@@ -100,7 +110,7 @@ declare_class!(
         fn safe_area_insets_did_change(&self) {
             let _: () = unsafe { msg_send![super(self), safeAreaInsetsDidChange] };
             // `layoutSubviews` then reports `Resized`, after which `Window::safe_area` is current.
-            self.setNeedsLayout();
+            unsafe { self.setNeedsLayout() };
         }
 
         #[method(setContentScaleFactor:)]
@@ -350,12 +360,232 @@ declare_class!(
 
         #[method(insertText:)]
         fn insert_text(&self, text: &NSString) {
-            self.handle_insert_text(text)
+            if self.ivars().marked_text.borrow().text.is_empty() {
+                self.handle_insert_text(text)
+            } else {
+                self.commit(text.to_string())
+            }
         }
 
         #[method(deleteBackward)]
         fn delete_backward(&self) {
             self.handle_delete_backward()
+        }
+    }
+
+    // Positions count UTF-16 units into the marked text, the only text the keyboard is shown.
+    unsafe impl UITextInput for WinitView {
+        #[method_id(textInRange:)]
+        fn text_in_range(&self, range: &UITextRange) -> Option<Retained<NSString>> {
+            let (start, end) = TextRange::offsets(range);
+            Some(NSString::from_str(&self.ivars().marked_text.borrow().slice(start, end)))
+        }
+
+        #[method(replaceRange:withText:)]
+        fn replace_range(&self, _range: &UITextRange, text: &NSString) {
+            self.commit(text.to_string())
+        }
+
+        #[method_id(selectedTextRange)]
+        fn selected_text_range(&self) -> Option<Retained<UITextRange>> {
+            let (start, end) = self.ivars().marked_text.borrow().selection;
+            Some(TextRange::new(MainThreadMarker::from(self), start, end))
+        }
+
+        #[method(setSelectedTextRange:)]
+        fn set_selected_text_range(&self, range: Option<&UITextRange>) {
+            let mut marked = self.ivars().marked_text.borrow_mut();
+            let len = marked.len();
+            let (start, end) = range.map(TextRange::offsets).unwrap_or((len, len));
+            marked.selection = (start.clamp(0, len), end.clamp(0, len));
+        }
+
+        #[method_id(markedTextRange)]
+        fn marked_text_range(&self) -> Option<Retained<UITextRange>> {
+            let len = self.ivars().marked_text.borrow().len();
+            (len > 0).then(|| TextRange::new(MainThreadMarker::from(self), 0, len))
+        }
+
+        #[method_id(markedTextStyle)]
+        fn marked_text_style(&self) -> Option<Retained<AnyObject>> {
+            None
+        }
+
+        #[method(setMarkedTextStyle:)]
+        fn set_marked_text_style(&self, _style: Option<&AnyObject>) {}
+
+        #[method(setMarkedText:selectedRange:)]
+        fn set_marked_text(&self, text: Option<&NSString>, selected: NSRange) {
+            let (preedit, cursor) = {
+                let mut marked = self.ivars().marked_text.borrow_mut();
+                marked.text = text.map(|text| text.to_string()).unwrap_or_default();
+                let len = marked.len();
+                let start = (selected.location as isize).clamp(0, len);
+                let end = (start + selected.length as isize).clamp(0, len);
+                marked.selection = (start, end);
+                let cursor = (!marked.text.is_empty())
+                    .then(|| (marked.byte_offset(start), marked.byte_offset(end)));
+                (marked.text.clone(), cursor)
+            };
+            self.send_ime([Ime::Preedit(preedit, cursor)]);
+        }
+
+        #[method(unmarkText)]
+        fn unmark_text(&self) {
+            let text = std::mem::take(&mut self.ivars().marked_text.borrow_mut().text);
+            if !text.is_empty() {
+                self.commit(text);
+            }
+        }
+
+        #[method_id(beginningOfDocument)]
+        fn beginning_of_document(&self) -> Retained<UITextPosition> {
+            TextPosition::new(MainThreadMarker::from(self), 0)
+        }
+
+        #[method_id(endOfDocument)]
+        fn end_of_document(&self) -> Retained<UITextPosition> {
+            let len = self.ivars().marked_text.borrow().len();
+            TextPosition::new(MainThreadMarker::from(self), len)
+        }
+
+        #[method_id(textRangeFromPosition:toPosition:)]
+        fn text_range_from_position(
+            &self,
+            from: &UITextPosition,
+            to: &UITextPosition,
+        ) -> Option<Retained<UITextRange>> {
+            Some(TextRange::new(
+                MainThreadMarker::from(self),
+                TextPosition::offset(from),
+                TextPosition::offset(to),
+            ))
+        }
+
+        #[method_id(positionFromPosition:offset:)]
+        fn position_from_position(
+            &self,
+            position: &UITextPosition,
+            offset: isize,
+        ) -> Option<Retained<UITextPosition>> {
+            self.position_at(TextPosition::offset(position) + offset)
+        }
+
+        #[method_id(positionFromPosition:inDirection:offset:)]
+        fn position_in_direction(
+            &self,
+            position: &UITextPosition,
+            direction: isize,
+            offset: isize,
+        ) -> Option<Retained<UITextPosition>> {
+            let offset = if is_backward(direction) { -offset } else { offset };
+            self.position_at(TextPosition::offset(position) + offset)
+        }
+
+        #[method(comparePosition:toPosition:)]
+        fn compare_position(&self, position: &UITextPosition, other: &UITextPosition) -> isize {
+            TextPosition::offset(position).cmp(&TextPosition::offset(other)) as isize
+        }
+
+        #[method(offsetFromPosition:toPosition:)]
+        fn offset_from_position(&self, from: &UITextPosition, to: &UITextPosition) -> isize {
+            TextPosition::offset(to) - TextPosition::offset(from)
+        }
+
+        #[method_id(inputDelegate)]
+        fn input_delegate(&self) -> Option<Retained<AnyObject>> {
+            self.ivars().input_delegate.borrow().clone()
+        }
+
+        #[method(setInputDelegate:)]
+        fn set_input_delegate(&self, delegate: Option<&AnyObject>) {
+            *self.ivars().input_delegate.borrow_mut() = delegate.and_then(|delegate| unsafe {
+                Retained::retain(delegate as *const AnyObject as *mut AnyObject)
+            });
+        }
+
+        #[method_id(tokenizer)]
+        fn tokenizer(&self) -> Retained<AnyObject> {
+            self.ivars()
+                .tokenizer
+                .borrow_mut()
+                .get_or_insert_with(|| unsafe {
+                    let class = objc2::class!(UITextInputStringTokenizer);
+                    let tokenizer: objc2::rc::Allocated<AnyObject> = msg_send_id![class, alloc];
+                    msg_send_id![tokenizer, initWithTextInput: self]
+                })
+                .clone()
+        }
+
+        #[method_id(positionWithinRange:farthestInDirection:)]
+        fn position_within_range(
+            &self,
+            range: &UITextRange,
+            direction: isize,
+        ) -> Option<Retained<UITextPosition>> {
+            let (start, end) = TextRange::offsets(range);
+            self.position_at(if is_backward(direction) { start } else { end })
+        }
+
+        #[method_id(characterRangeByExtendingPosition:inDirection:)]
+        fn character_range_by_extending(
+            &self,
+            position: &UITextPosition,
+            direction: isize,
+        ) -> Option<Retained<UITextRange>> {
+            let offset = TextPosition::offset(position);
+            let len = self.ivars().marked_text.borrow().len();
+            let other = if is_backward(direction) { offset - 1 } else { offset + 1 };
+            Some(TextRange::new(MainThreadMarker::from(self), offset, other.clamp(0, len)))
+        }
+
+        #[method(baseWritingDirectionForPosition:inDirection:)]
+        fn base_writing_direction(&self, _position: &UITextPosition, _direction: isize) -> isize {
+            // NSWritingDirectionNatural
+            -1
+        }
+
+        #[method(setBaseWritingDirection:forRange:)]
+        fn set_base_writing_direction(&self, _direction: isize, _range: &UITextRange) {}
+
+        #[method(firstRectForRange:)]
+        fn first_rect_for_range(&self, _range: &UITextRange) -> CGRect {
+            self.ivars().ime_cursor_area.get()
+        }
+
+        #[method(caretRectForPosition:)]
+        fn caret_rect_for_position(&self, _position: &UITextPosition) -> CGRect {
+            let area = self.ivars().ime_cursor_area.get();
+            CGRect {
+                origin: CGPoint { x: area.origin.x + area.size.width, y: area.origin.y },
+                size: CGSize { width: 2.0, height: area.size.height },
+            }
+        }
+
+        #[method_id(selectionRectsForRange:)]
+        fn selection_rects_for_range(&self, _range: &UITextRange) -> Retained<NSArray<AnyObject>> {
+            NSArray::new()
+        }
+
+        #[method_id(closestPositionToPoint:)]
+        fn closest_position_to_point(&self, _point: CGPoint) -> Option<Retained<UITextPosition>> {
+            let len = self.ivars().marked_text.borrow().len();
+            self.position_at(len)
+        }
+
+        #[method_id(closestPositionToPoint:withinRange:)]
+        fn closest_position_within_range(
+            &self,
+            _point: CGPoint,
+            range: &UITextRange,
+        ) -> Option<Retained<UITextPosition>> {
+            self.position_at(TextRange::offsets(range).1)
+        }
+
+        #[method_id(characterRangeAtPoint:)]
+        fn character_range_at_point(&self, _point: CGPoint) -> Option<Retained<UITextRange>> {
+            let len = self.ivars().marked_text.borrow().len();
+            Some(TextRange::new(MainThreadMarker::from(self), len, len))
         }
     }
 );
@@ -375,6 +605,11 @@ impl WinitView {
             rotation_last_delta: Cell::new(0.0),
             pinch_last_delta: Cell::new(0.0),
             pan_last_delta: Cell::new(CGPoint { x: 0.0, y: 0.0 }),
+
+            marked_text: RefCell::new(MarkedText::default()),
+            ime_cursor_area: Cell::new(CGRect::ZERO),
+            input_delegate: RefCell::new(None),
+            tokenizer: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send_id![super(this), initWithFrame: frame] };
 
@@ -547,6 +782,52 @@ impl WinitView {
         app_state::handle_nonuser_events(mtm, touch_events);
     }
 
+    pub(crate) fn set_ime_cursor_area(&self, area: CGRect) {
+        self.ivars().ime_cursor_area.set(area);
+    }
+
+    /// Drops any marked text when the keyboard goes away.
+    pub(crate) fn clear_marked_text(&self) {
+        let text = std::mem::take(&mut self.ivars().marked_text.borrow_mut().text);
+        if !text.is_empty() {
+            self.send_ime([Ime::Preedit(String::new(), None)]);
+        }
+    }
+
+    fn position_at(&self, offset: isize) -> Option<Retained<UITextPosition>> {
+        let len = self.ivars().marked_text.borrow().len();
+        (0..=len).contains(&offset).then(|| TextPosition::new(MainThreadMarker::from(self), offset))
+    }
+
+    /// Ends composition with `text` as typed.
+    fn commit(&self, text: String) {
+        let had_marked = {
+            let mut marked = self.ivars().marked_text.borrow_mut();
+            let had = !marked.text.is_empty();
+            *marked = MarkedText::default();
+            had
+        };
+
+        let clear = had_marked.then_some(Ime::Preedit(String::new(), None));
+        self.send_ime(clear.into_iter().chain([Ime::Commit(text)]));
+    }
+
+    fn send_ime(&self, events: impl IntoIterator<Item = Ime>) {
+        let Some(window) = self.window() else { return };
+        let window_id = RootWindowId(window.id());
+        let mtm = MainThreadMarker::from(self);
+        let events: Vec<_> = events
+            .into_iter()
+            .map(|ime| {
+                EventWrapper::StaticEvent(Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::Ime(ime),
+                })
+            })
+            .collect();
+        app_state::handle_nonuser_events(mtm, events);
+    }
+
     fn handle_insert_text(&self, text: &NSString) {
         let window = self.window().unwrap();
         let window_id = RootWindowId(window.id());
@@ -623,4 +904,9 @@ impl WinitView {
             }),
         );
     }
+}
+
+/// Whether a `UITextLayoutDirection` points back in the text (left or up).
+fn is_backward(direction: isize) -> bool {
+    direction == 3 || direction == 4
 }
