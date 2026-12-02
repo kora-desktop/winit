@@ -22,6 +22,7 @@ use objc2_foundation::{
 };
 use objc2_ui_kit::{UIApplication, UICoordinateSpace, UIView, UIWindow};
 
+use super::display_link::DisplayLink;
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalSize;
 use crate::event::{Event, InnerSizeWriter, StartCause, WindowEvent};
@@ -138,6 +139,8 @@ pub(crate) struct AppState {
     app_state: Option<AppStateImpl>,
     control_flow: ControlFlow,
     waker: EventLoopWaker,
+    display_link: Option<DisplayLink>,
+    vsync_redraws: HashSet<Retained<WinitUIWindow>>,
 }
 
 impl AppState {
@@ -163,6 +166,8 @@ impl AppState {
                     }),
                     control_flow: ControlFlow::default(),
                     waker,
+                    display_link: None,
+                    vsync_redraws: HashSet::new(),
                 });
             }
             init_guard(&mut guard);
@@ -437,21 +442,39 @@ pub(crate) fn set_key_window(mtm: MainThreadMarker, window: &Retained<WinitUIWin
     window.makeKeyAndVisible();
 }
 
-pub(crate) fn queue_gl_or_metal_redraw(mtm: MainThreadMarker, window: Retained<WinitUIWindow>) {
+/// Asks for `RedrawRequested` on the display's next vsync.
+pub(crate) fn request_vsync_redraw(mtm: MainThreadMarker, window: Retained<WinitUIWindow>) {
     let mut this = AppState::get_mut(mtm);
+    if this.has_terminated() {
+        return;
+    }
+    let _ = this.vsync_redraws.insert(window);
+    this.display_link.get_or_insert_with(|| DisplayLink::new(mtm)).set_paused(false);
+}
+
+/// Queues the windows waiting for a vsync; they get `RedrawRequested` before the run loop
+/// sleeps again. Pauses the link once a vsync passes with nothing to draw.
+pub(crate) fn display_link_fired(mtm: MainThreadMarker, timestamp: f64) {
+    let mut this = AppState::get_mut(mtm);
+    if let Some(link) = &this.display_link {
+        link.tick(timestamp);
+    }
+    let windows = mem::take(&mut this.vsync_redraws);
+    if windows.is_empty() {
+        if let Some(link) = &this.display_link {
+            link.set_paused(true);
+        }
+        return;
+    }
     match this.state_mut() {
         &mut AppStateImpl::NotLaunched { ref mut queued_gpu_redraws, .. }
         | &mut AppStateImpl::Launching { ref mut queued_gpu_redraws, .. }
         | &mut AppStateImpl::ProcessingEvents { ref mut queued_gpu_redraws, .. }
         | &mut AppStateImpl::InUserCallback { ref mut queued_gpu_redraws, .. } => {
-            let _ = queued_gpu_redraws.insert(window);
+            queued_gpu_redraws.extend(windows);
         },
-        s @ &mut AppStateImpl::ProcessingRedraws { .. }
-        | s @ &mut AppStateImpl::Waiting { .. }
-        | s @ &mut AppStateImpl::PollFinished { .. } => bug!("unexpected state {:?}", s),
-        &mut AppStateImpl::Terminated => {
-            panic!("Attempt to create a `Window` after the app has terminated")
-        },
+        // Not between waking and sleeping: try again on the next vsync.
+        _ => this.vsync_redraws = windows,
     }
 }
 
