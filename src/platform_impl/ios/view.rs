@@ -926,14 +926,20 @@ impl WinitView {
     /// Takes the app's text around the cursor. Text the app changed itself, such as a sent
     /// message it cleared, is announced to the keyboard so it reads the context again.
     pub(crate) fn set_surrounding_text(&self, field: Field) {
+        let text_before = self.ivars().field.borrow().field().text.clone();
         let changed = self.ivars().field.borrow_mut().surrounding(field).is_some();
+        // A text change makes UIKit collapse the selection, so a selection the app made
+        // (a long press, a handle) is announced as a selection change only.
+        let text_changed = changed && self.ivars().field.borrow().field().text != text_before;
         let delegate = self.ivars().input_delegate.borrow().clone();
-        trace_input!("surrounding text changed by the app: {changed}");
+        trace_input!("surrounding text changed by the app: {changed}, text: {text_changed}");
         if let (true, Some(delegate)) = (changed, delegate) {
             unsafe {
                 let _: () = msg_send![&delegate, selectionWillChange: self];
-                let _: () = msg_send![&delegate, textWillChange: self];
-                let _: () = msg_send![&delegate, textDidChange: self];
+                if text_changed {
+                    let _: () = msg_send![&delegate, textWillChange: self];
+                    let _: () = msg_send![&delegate, textDidChange: self];
+                }
                 let _: () = msg_send![&delegate, selectionDidChange: self];
             }
         }
