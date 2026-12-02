@@ -17,7 +17,7 @@ pub(crate) fn read(app: &AndroidApp) -> Option<Insets> {
     vm.attach_current_thread(|env| -> Result<Insets> {
         // SAFETY: a global reference android-activity owns and keeps alive with `app`; a cast
         // never deletes it.
-        let activity = unsafe { env.as_cast_raw::<JObject>(&activity)? };
+        let activity = unsafe { env.as_cast_raw::<JObject<'_>>(&activity)? };
         query(env, &activity, sdk)
     })
     .ok()
