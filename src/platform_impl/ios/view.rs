@@ -14,9 +14,8 @@ use objc2_ui_kit::{
     UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
     UIKeyboardWillHideNotification, UIKeyboardWillShowNotification, UIPanGestureRecognizer,
     UIPinchGestureRecognizer, UIResponder, UIRotationGestureRecognizer, UITapGestureRecognizer,
-    UITextAutocorrectionType, UITextInput, UITextInputTraits, UITextPosition,
-    UITextSpellCheckingType, UITextRange, UITouch, UITouchPhase,
-    UITouchType, UITraitEnvironment, UIView,
+    UITextAutocorrectionType, UITextInput, UITextInputTraits, UITextPosition, UITextRange,
+    UITextSpellCheckingType, UITouch, UITouchPhase, UITouchType, UITraitEnvironment, UIView,
 };
 
 use super::app_state::{self, EventWrapper};
