@@ -197,10 +197,12 @@ mod tests {
         // The keyboard takes the word back to compose it again, then corrects it.
         assert_eq!(ime.update("cat", 3, Some((0, 3))), [Backspace]);
         assert_eq!(ime.update("cats", 4, Some((0, 4))), [preedit("s", 1)]);
-        assert_eq!(
-            ime.update("cuts", 4, Some((0, 4))),
-            [hide(), Backspace, Backspace, preedit("uts", 3)]
-        );
+        assert_eq!(ime.update("cuts", 4, Some((0, 4))), [
+            hide(),
+            Backspace,
+            Backspace,
+            preedit("uts", 3)
+        ]);
         assert_eq!(ime.update("cuts ", 5, None), [hide(), commit("uts ")]);
     }
 
