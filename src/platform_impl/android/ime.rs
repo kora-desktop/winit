@@ -9,12 +9,18 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ImeEdit {
     /// Delete this many bytes before and after the cursor.
-    Delete { before: usize, after: usize },
+    Delete {
+        before: usize,
+        after: usize,
+    },
     Commit(String),
     /// The text being composed and the cursor in it; empty to hide it.
     Preedit(String, Option<(usize, usize)>),
     /// Move the cursor and the selection's other end.
-    Select { cursor: usize, anchor: usize },
+    Select {
+        cursor: usize,
+        anchor: usize,
+    },
 }
 
 /// A field's text outside of any composition, with its cursor and selection anchor in bytes.
@@ -152,11 +158,13 @@ impl ImeText {
     }
 
     /// The field as the app has it once it applied every edit sent so far.
+    #[cfg_attr(not(ios_platform), allow(dead_code))]
     pub(crate) fn field(&self) -> &Field {
         &self.committed
     }
 
     /// Replaces bytes `start..end` of the app's field with `text`, and puts the cursor after it.
+    #[cfg_attr(not(ios_platform), allow(dead_code))]
     pub(crate) fn replace(&mut self, start: usize, end: usize, text: &str) -> Vec<ImeEdit> {
         let old = &self.committed;
         let end = end.min(old.text.len());
@@ -175,9 +183,14 @@ impl ImeText {
     }
 
     /// Moves the app's cursor and selection anchor.
+    #[cfg_attr(not(ios_platform), allow(dead_code))]
     pub(crate) fn select(&mut self, cursor: usize, anchor: usize) -> Vec<ImeEdit> {
         let len = self.committed.text.len();
-        let field = Field { text: self.committed.text.clone(), cursor: cursor.min(len), anchor: anchor.min(len) };
+        let field = Field {
+            text: self.committed.text.clone(),
+            cursor: cursor.min(len),
+            anchor: anchor.min(len),
+        };
         if field == self.committed {
             return Vec::new();
         }

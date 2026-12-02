@@ -1412,8 +1412,8 @@ impl Window {
     ///
     /// ## Platform-specific
     ///
-    /// - **Wayland:** Sent through `zwp_text_input_v3`; text past the protocol's 4000-byte
-    ///   limit is cut to a window around the cursor.
+    /// - **Wayland:** Sent through `zwp_text_input_v3`; text past the protocol's 4000-byte limit is
+    ///   cut to a window around the cursor.
     /// - **Android:** Becomes the soft keyboard's text.
     /// - **iOS:** Becomes the document of the view's `UITextInput`.
     /// - **Others:** Unsupported.
