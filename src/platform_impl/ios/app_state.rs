@@ -454,8 +454,11 @@ pub(crate) fn request_vsync_redraw(mtm: MainThreadMarker, window: Retained<Winit
 
 /// Queues the windows waiting for a vsync; they get `RedrawRequested` before the run loop
 /// sleeps again. Pauses the link once a vsync passes with nothing to draw.
-pub(crate) fn display_link_fired(mtm: MainThreadMarker) {
+pub(crate) fn display_link_fired(mtm: MainThreadMarker, timestamp: f64) {
     let mut this = AppState::get_mut(mtm);
+    if let Some(link) = &this.display_link {
+        link.tick(timestamp);
+    }
     let windows = mem::take(&mut this.vsync_redraws);
     if windows.is_empty() {
         if let Some(link) = &this.display_link {
