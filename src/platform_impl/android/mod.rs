@@ -22,7 +22,7 @@ use crate::event::{self, Force, InnerSizeWriter, StartCause};
 use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
 use crate::keyboard::{Key, KeyLocation, NamedKey};
 use crate::platform::pump_events::PumpStatus;
-use crate::platform_impl::{android_ime as ime, Fullscreen};
+use crate::platform_impl::{ime_text as ime, Fullscreen};
 use crate::window::{
     self, CursorGrabMode, CustomCursor, CustomCursorSource, ImePurpose, ResizeDirection, Theme,
     WindowButtons, WindowLevel,
@@ -41,6 +41,8 @@ static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 static IME_DISABLED: AtomicBool = AtomicBool::new(false);
 /// Counts the times the window cleared the soft keyboard's text.
 static IME_RESETS: AtomicUsize = AtomicUsize::new(0);
+/// The soft keyboard's text against the app's; the window reads it when the app's text changes.
+static IME: Mutex<ime::ImeText> = Mutex::new(ime::ImeText::new());
 
 /// Returns the minimum `Option<Duration>`, taking into account that `None`
 /// equates to an infinite timeout, not a zero timeout (so can't just use
@@ -151,10 +153,6 @@ pub struct EventLoop<T: 'static> {
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
-    /// The soft keyboard's text, as the app has it.
-    ime: ime::ImeText,
-    /// The `IME_RESETS` count that `ime` started from.
-    ime_resets: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -211,8 +209,6 @@ impl<T: 'static> EventLoop<T> {
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
-            ime: Default::default(),
-            ime_resets: 0,
         })
     }
 
@@ -504,7 +500,7 @@ impl<T: 'static> EventLoop<T> {
                 };
                 // The keyboard ends its composition after the action, if at all.
                 let mut edits = self.ime_resets();
-                edits.extend(self.ime.commit_preedit());
+                edits.extend(IME.lock().unwrap().commit_preedit());
                 let window_id = window::WindowId(WindowId);
                 for event in ime_events(edits).into_iter().chain(key_taps(keycode, key)) {
                     callback(event::Event::WindowEvent { window_id, event }, self.window_target());
@@ -520,12 +516,7 @@ impl<T: 'static> EventLoop<T> {
 
     /// Forgets the soft keyboard's text if the window cleared it since.
     fn ime_resets(&mut self) -> Vec<ime::ImeEdit> {
-        let resets = IME_RESETS.load(Ordering::Relaxed);
-        if resets == self.ime_resets {
-            return Vec::new();
-        }
-        self.ime_resets = resets;
-        self.ime.reset()
+        IME.lock().unwrap().catch_up(IME_RESETS.load(Ordering::Relaxed))
     }
 
     /// Turns the soft keyboard's text state into IME events.
@@ -536,7 +527,12 @@ impl<T: 'static> EventLoop<T> {
         let mut edits = self.ime_resets();
         if !IME_DISABLED.load(Ordering::Relaxed) {
             let compose = state.compose_region.map(|span| (span.start, span.end));
-            edits.extend(self.ime.update(&state.text, state.selection.end, compose));
+            let selection = (state.selection.start, state.selection.end);
+            edits.extend(IME.lock().unwrap().update_with_selection(
+                &state.text,
+                selection,
+                compose,
+            ));
         }
         debug!("soft keyboard text {state:?}: {edits:?}");
 
@@ -1000,6 +996,28 @@ impl Window {
 
     pub fn set_ime_purpose(&self, _purpose: ImePurpose) {}
 
+    pub fn set_ime_surrounding_text(&self, surrounding: Option<crate::window::ImeSurroundingText>) {
+        let Some(surrounding) = surrounding else { return };
+        if IME_DISABLED.load(Ordering::Relaxed) {
+            return;
+        }
+        let field = ime::Field {
+            text: surrounding.text,
+            cursor: surrounding.cursor,
+            anchor: surrounding.anchor,
+        };
+        // Only text the app changed itself goes to the keyboard, which then predicts from it.
+        let mut ime = IME.lock().unwrap();
+        ime.see_resets(IME_RESETS.load(Ordering::Relaxed));
+        if let Some((text, (start, end))) = ime.surrounding(field) {
+            self.app.set_text_input_state(TextInputState {
+                text,
+                selection: TextSpan { start, end },
+                compose_region: None,
+            });
+        }
+    }
+
     pub fn focus_window(&self) {}
 
     pub fn request_user_attention(&self, _request_type: Option<window::UserAttentionType>) {}
@@ -1224,7 +1242,15 @@ fn ime_events(edits: Vec<ime::ImeEdit>) -> Vec<event::WindowEvent> {
     let mut events = Vec::new();
     for edit in edits {
         match edit {
-            ime::ImeEdit::Backspace => events.extend(key_taps(Keycode::Del, NamedKey::Backspace)),
+            ime::ImeEdit::Delete { before, after } => {
+                events.push(event::WindowEvent::Ime(event::Ime::DeleteSurrounding {
+                    before_bytes: before,
+                    after_bytes: after,
+                }))
+            },
+            ime::ImeEdit::Select { cursor, anchor } => {
+                events.push(event::WindowEvent::Ime(event::Ime::Select { cursor, anchor }))
+            },
             ime::ImeEdit::Commit(text) => {
                 events.push(event::WindowEvent::Ime(event::Ime::Commit(text)))
             },

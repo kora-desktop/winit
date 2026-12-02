@@ -14,8 +14,8 @@ use objc2_ui_kit::{
     UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
     UIKeyboardWillHideNotification, UIKeyboardWillShowNotification, UIPanGestureRecognizer,
     UIPinchGestureRecognizer, UIResponder, UIRotationGestureRecognizer, UITapGestureRecognizer,
-    UITextInput, UITextInputTraits, UITextPosition, UITextRange, UITouch, UITouchPhase,
-    UITouchType, UITraitEnvironment, UIView,
+    UITextAutocorrectionType, UITextInput, UITextInputTraits, UITextPosition, UITextRange,
+    UITextSpellCheckingType, UITouch, UITouchPhase, UITouchType, UITraitEnvironment, UIView,
 };
 
 use super::app_state::{self, EventWrapper};
@@ -25,6 +25,7 @@ use super::window::WinitUIWindow;
 use crate::dpi::PhysicalPosition;
 use crate::event::{ElementState, Event, Force, Ime, KeyEvent, Touch, TouchPhase, WindowEvent};
 use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKeyCode, PhysicalKey};
+use crate::platform_impl::ime_text::{Document, Field, ImeEdit, ImeText};
 use crate::platform_impl::platform::DEVICE_ID;
 use crate::platform_impl::KeyEventExtra;
 use crate::window::{WindowAttributes, WindowId as RootWindowId};
@@ -41,6 +42,8 @@ pub struct WinitViewState {
     pan_last_delta: Cell<CGPoint>,
 
     marked_text: RefCell<MarkedText>,
+    /// The app's text around the cursor, which the keyboard reads and edits.
+    field: RefCell<ImeText>,
     ime_cursor_area: Cell<CGRect>,
     input_delegate: RefCell<Option<Retained<AnyObject>>>,
     tokenizer: RefCell<Option<Retained<AnyObject>>>,
@@ -48,6 +51,13 @@ pub struct WinitViewState {
     // The soft keyboard's frame in screen space while it is shown.
     keyboard_frame: Cell<Option<CGRect>>,
     keyboard_observers: RefCell<Option<Observers>>,
+}
+
+/// Logs what the keyboard asks of the text input, to see how it edits the text.
+macro_rules! trace_input {
+    ($($arg:tt)*) => {
+        tracing::debug!(target: "winit::ios::text_input", $($arg)*)
+    };
 }
 
 declare_class!(
@@ -342,6 +352,20 @@ declare_class!(
             app_state::handle_nonuser_event(mtm, gesture_event);
         }
 
+        // Shows which optional text input methods UIKit looks for.
+        #[method(respondsToSelector:)]
+        fn responds_to_selector(&self, selector: objc2::runtime::Sel) -> bool {
+            let responds: bool = unsafe { msg_send![super(self), respondsToSelector: selector] };
+            let name = selector.name();
+            if ["ext", "orrect", "eplace", "nsert", "Suggest", "suggest", "lternative", "ange"]
+                .iter()
+                .any(|part| name.contains(part))
+            {
+                trace_input!("respondsToSelector {name} {responds}");
+            }
+            responds
+        }
+
         #[method(canBecomeFirstResponder)]
         fn can_become_first_responder(&self) -> bool {
             true
@@ -358,6 +382,16 @@ declare_class!(
     }
 
     unsafe impl UITextInputTraits for WinitView {
+        // Without these UIKit offers corrections in the bar but never applies one on space.
+        #[method(autocorrectionType)]
+        fn autocorrection_type(&self) -> UITextAutocorrectionType {
+            UITextAutocorrectionType::Yes
+        }
+
+        #[method(spellCheckingType)]
+        fn spell_checking_type(&self) -> UITextSpellCheckingType {
+            UITextSpellCheckingType::Yes
+        }
     }
 
     unsafe impl UIKeyInput for WinitView {
@@ -368,7 +402,12 @@ declare_class!(
 
         #[method(insertText:)]
         fn insert_text(&self, text: &NSString) {
+            trace_input!("insertText {:?}", text.to_string());
             if self.ivars().marked_text.borrow().text.is_empty() {
+                let field = self.ivars().field.borrow().field().clone();
+                let (low, high) = (field.cursor.min(field.anchor), field.cursor.max(field.anchor));
+                // The app applies the keys to its field; the edits only keep ours in step.
+                drop(self.ivars().field.borrow_mut().replace(low, high, &text.to_string()));
                 self.handle_insert_text(text)
             } else {
                 self.commit(text.to_string())
@@ -377,41 +416,87 @@ declare_class!(
 
         #[method(deleteBackward)]
         fn delete_backward(&self) {
+            trace_input!("deleteBackward");
+            {
+                let mut ime = self.ivars().field.borrow_mut();
+                let field = ime.field().clone();
+                let (low, high) = (field.cursor.min(field.anchor), field.cursor.max(field.anchor));
+                let start = match low == high {
+                    true => field.text[..low].char_indices().next_back().map_or(0, |(i, _)| i),
+                    false => low,
+                };
+                drop(ime.replace(start, high, ""));
+            }
             self.handle_delete_backward()
         }
     }
 
-    // Positions count UTF-16 units into the marked text, the only text the keyboard is shown.
+    // Positions count UTF-16 units into the document: the app's text around the cursor, with
+    // the marked text in place of its selection.
     unsafe impl UITextInput for WinitView {
         #[method_id(textInRange:)]
         fn text_in_range(&self, range: &UITextRange) -> Option<Retained<NSString>> {
+            trace_input!("textInRange {:?}", TextRange::offsets(range));
             let (start, end) = TextRange::offsets(range);
-            Some(NSString::from_str(&self.ivars().marked_text.borrow().slice(start, end)))
+            Some(NSString::from_str(&self.document().slice16(start as usize, end as usize)))
         }
 
         #[method(replaceRange:withText:)]
-        fn replace_range(&self, _range: &UITextRange, text: &NSString) {
-            self.commit(text.to_string())
+        fn replace_range(&self, range: &UITextRange, text: &NSString) {
+            trace_input!("replaceRange {:?} withText {:?}", TextRange::offsets(range), text.to_string());
+            if !self.ivars().marked_text.borrow().text.is_empty() {
+                return self.commit(text.to_string());
+            }
+            // An autocorrection or a suggestion replacing a word of the app's text.
+            let document = self.document();
+            let (start, end) = TextRange::offsets(range);
+            let (start, end) =
+                (document.field_byte(start as usize), document.field_byte(end as usize));
+            let edits = self.ivars().field.borrow_mut().replace(start, end, &text.to_string());
+            self.send_edits(edits);
         }
 
         #[method_id(selectedTextRange)]
         fn selected_text_range(&self) -> Option<Retained<UITextRange>> {
-            let (start, end) = self.ivars().marked_text.borrow().selection;
-            Some(TextRange::new(MainThreadMarker::from(self), start, end))
+            let document = self.document();
+            let marked = self.ivars().marked_text.borrow();
+            let (start, end) = match marked.text.is_empty() {
+                true => document.selection16(),
+                false => {
+                    let start = document.marked16().0;
+                    (start + marked.selection.0 as usize, start + marked.selection.1 as usize)
+                },
+            };
+            Some(TextRange::new(MainThreadMarker::from(self), start as isize, end as isize))
         }
 
         #[method(setSelectedTextRange:)]
         fn set_selected_text_range(&self, range: Option<&UITextRange>) {
+            trace_input!("setSelectedTextRange {:?}", range.map(TextRange::offsets));
+            let document = self.document();
             let mut marked = self.ivars().marked_text.borrow_mut();
-            let len = marked.len();
-            let (start, end) = range.map(TextRange::offsets).unwrap_or((len, len));
-            marked.selection = (start.clamp(0, len), end.clamp(0, len));
+            if !marked.text.is_empty() {
+                let len = marked.len();
+                let at = document.marked16().0 as isize;
+                let (start, end) = range.map(TextRange::offsets).unwrap_or((at + len, at + len));
+                marked.selection = ((start - at).clamp(0, len), (end - at).clamp(0, len));
+                return;
+            }
+            drop(marked);
+            // The keyboard's cursor control, or the selection handles.
+            let Some((anchor, cursor)) = range.map(TextRange::offsets) else { return };
+            let (anchor, cursor) = (
+                document.field_byte(anchor.max(0) as usize),
+                document.field_byte(cursor.max(0) as usize),
+            );
+            let edits = self.ivars().field.borrow_mut().select(cursor, anchor);
+            self.send_edits(edits);
         }
 
         #[method_id(markedTextRange)]
         fn marked_text_range(&self) -> Option<Retained<UITextRange>> {
-            let len = self.ivars().marked_text.borrow().len();
-            (len > 0).then(|| TextRange::new(MainThreadMarker::from(self), 0, len))
+            let (start, end) = self.document().marked16();
+            (end > start).then(|| TextRange::new(MainThreadMarker::from(self), start as isize, end as isize))
         }
 
         #[method_id(markedTextStyle)]
@@ -424,6 +509,7 @@ declare_class!(
 
         #[method(setMarkedText:selectedRange:)]
         fn set_marked_text(&self, text: Option<&NSString>, selected: NSRange) {
+            trace_input!("setMarkedText {:?} {:?}", text.map(|text| text.to_string()), (selected.location, selected.length));
             let (preedit, cursor) = {
                 let mut marked = self.ivars().marked_text.borrow_mut();
                 marked.text = text.map(|text| text.to_string()).unwrap_or_default();
@@ -440,6 +526,7 @@ declare_class!(
 
         #[method(unmarkText)]
         fn unmark_text(&self) {
+            trace_input!("unmarkText");
             let text = std::mem::take(&mut self.ivars().marked_text.borrow_mut().text);
             if !text.is_empty() {
                 self.commit(text);
@@ -453,7 +540,7 @@ declare_class!(
 
         #[method_id(endOfDocument)]
         fn end_of_document(&self) -> Retained<UITextPosition> {
-            let len = self.ivars().marked_text.borrow().len();
+            let len = self.document().len16() as isize;
             TextPosition::new(MainThreadMarker::from(self), len)
         }
 
@@ -542,7 +629,7 @@ declare_class!(
             direction: isize,
         ) -> Option<Retained<UITextRange>> {
             let offset = TextPosition::offset(position);
-            let len = self.ivars().marked_text.borrow().len();
+            let len = self.document().len16() as isize;
             let other = if is_backward(direction) { offset - 1 } else { offset + 1 };
             Some(TextRange::new(MainThreadMarker::from(self), offset, other.clamp(0, len)))
         }
@@ -577,7 +664,7 @@ declare_class!(
 
         #[method_id(closestPositionToPoint:)]
         fn closest_position_to_point(&self, _point: CGPoint) -> Option<Retained<UITextPosition>> {
-            let len = self.ivars().marked_text.borrow().len();
+            let len = self.document().selection16().1 as isize;
             self.position_at(len)
         }
 
@@ -592,7 +679,7 @@ declare_class!(
 
         #[method_id(characterRangeAtPoint:)]
         fn character_range_at_point(&self, _point: CGPoint) -> Option<Retained<UITextRange>> {
-            let len = self.ivars().marked_text.borrow().len();
+            let len = self.document().selection16().1 as isize;
             Some(TextRange::new(MainThreadMarker::from(self), len, len))
         }
     }
@@ -615,6 +702,7 @@ impl WinitView {
             pan_last_delta: Cell::new(CGPoint { x: 0.0, y: 0.0 }),
 
             marked_text: RefCell::new(MarkedText::default()),
+            field: RefCell::new(ImeText::new()),
             ime_cursor_area: Cell::new(CGRect::ZERO),
             input_delegate: RefCell::new(None),
             tokenizer: RefCell::new(None),
@@ -830,8 +918,47 @@ impl WinitView {
         self.ivars().ime_cursor_area.set(area);
     }
 
+    /// The document the keyboard addresses.
+    fn document(&self) -> Document {
+        Document::new(self.ivars().field.borrow().field(), &self.ivars().marked_text.borrow().text)
+    }
+
+    /// Takes the app's text around the cursor. Text the app changed itself, such as a sent
+    /// message it cleared, is announced to the keyboard so it reads the context again.
+    pub(crate) fn set_surrounding_text(&self, field: Field) {
+        let text_before = self.ivars().field.borrow().field().text.clone();
+        let changed = self.ivars().field.borrow_mut().surrounding(field).is_some();
+        // A text change makes UIKit collapse the selection, so a selection the app made
+        // (a long press, a handle) is announced as a selection change only.
+        let text_changed = changed && self.ivars().field.borrow().field().text != text_before;
+        let delegate = self.ivars().input_delegate.borrow().clone();
+        trace_input!("surrounding text changed by the app: {changed}, text: {text_changed}");
+        if let (true, Some(delegate)) = (changed, delegate) {
+            unsafe {
+                let _: () = msg_send![&delegate, selectionWillChange: self];
+                if text_changed {
+                    let _: () = msg_send![&delegate, textWillChange: self];
+                    let _: () = msg_send![&delegate, textDidChange: self];
+                }
+                let _: () = msg_send![&delegate, selectionDidChange: self];
+            }
+        }
+    }
+
+    fn send_edits(&self, edits: Vec<ImeEdit>) {
+        self.send_ime(edits.into_iter().map(|edit| match edit {
+            ImeEdit::Delete { before, after } => {
+                Ime::DeleteSurrounding { before_bytes: before, after_bytes: after }
+            },
+            ImeEdit::Commit(text) => Ime::Commit(text),
+            ImeEdit::Preedit(text, cursor) => Ime::Preedit(text, cursor),
+            ImeEdit::Select { cursor, anchor } => Ime::Select { cursor, anchor },
+        }));
+    }
+
     /// Drops any marked text when the keyboard goes away.
     pub(crate) fn clear_marked_text(&self) {
+        drop(self.ivars().field.borrow_mut().reset());
         let text = std::mem::take(&mut self.ivars().marked_text.borrow_mut().text);
         if !text.is_empty() {
             self.send_ime([Ime::Preedit(String::new(), None)]);
@@ -839,7 +966,7 @@ impl WinitView {
     }
 
     fn position_at(&self, offset: isize) -> Option<Retained<UITextPosition>> {
-        let len = self.ivars().marked_text.borrow().len();
+        let len = self.document().len16() as isize;
         (0..=len).contains(&offset).then(|| TextPosition::new(MainThreadMarker::from(self), offset))
     }
 
@@ -851,6 +978,10 @@ impl WinitView {
             *marked = MarkedText::default();
             had
         };
+
+        let field = self.ivars().field.borrow().field().clone();
+        let (low, high) = (field.cursor.min(field.anchor), field.cursor.max(field.anchor));
+        drop(self.ivars().field.borrow_mut().replace(low, high, &text));
 
         let clear = had_marked.then_some(Ime::Preedit(String::new(), None));
         self.send_ime(clear.into_iter().chain([Ime::Commit(text)]));
