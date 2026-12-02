@@ -192,13 +192,16 @@ mod tests {
     #[test]
     fn a_correction_replaces_only_what_changed() {
         let mut ime = ImeText::default();
-        assert_eq!(ime.update("teh", 3, Some((0, 3))), [preedit("teh", 3)]);
-        assert_eq!(ime.update("the ", 4, None), [hide(), commit("the ")]);
+        assert_eq!(ime.update("cta", 3, Some((0, 3))), [preedit("cta", 3)]);
+        assert_eq!(ime.update("cat ", 4, None), [hide(), commit("cat ")]);
         // The keyboard takes the word back to compose it again, then corrects it.
-        assert_eq!(ime.update("the", 3, Some((0, 3))), [Backspace]);
-        assert_eq!(ime.update("then", 4, Some((0, 4))), [preedit("n", 1)]);
-        assert_eq!(ime.update("than", 4, Some((0, 4))), [hide(), Backspace, preedit("an", 2)]);
-        assert_eq!(ime.update("than ", 5, None), [hide(), commit("an ")]);
+        assert_eq!(ime.update("cat", 3, Some((0, 3))), [Backspace]);
+        assert_eq!(ime.update("cats", 4, Some((0, 4))), [preedit("s", 1)]);
+        assert_eq!(
+            ime.update("cuts", 4, Some((0, 4))),
+            [hide(), Backspace, Backspace, preedit("uts", 3)]
+        );
+        assert_eq!(ime.update("cuts ", 5, None), [hide(), commit("uts ")]);
     }
 
     #[test]
