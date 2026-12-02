@@ -590,6 +590,7 @@ impl<T: 'static> EventLoop<T> {
             },
         }
 
+        debug!("soft keyboard text {state:?}: {events:?}");
         for event in events {
             callback(event::Event::WindowEvent { window_id, event }, self.window_target());
         }
