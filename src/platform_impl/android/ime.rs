@@ -72,6 +72,7 @@ impl ImeText {
 
     /// Takes the keyboard's whole text, with the selection (start, end) and composing region
     /// in chars.
+    #[cfg_attr(not(android_platform), allow(dead_code))]
     pub(crate) fn update_with_selection(
         &mut self,
         text: &str,
@@ -137,6 +138,7 @@ impl ImeText {
     }
 
     /// Commits the preedit, for an action that ends the composition.
+    #[cfg_attr(not(android_platform), allow(dead_code))]
     pub(crate) fn commit_preedit(&mut self) -> Vec<ImeEdit> {
         match self.preedit.take() {
             Some((preedit, start)) => {
