@@ -2,7 +2,7 @@
 use std::cell::{Cell, RefCell};
 
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_foundation::{
     CGFloat, CGPoint, CGRect, CGSize, MainThreadMarker, NSArray, NSNotification,
@@ -13,14 +13,17 @@ use objc2_ui_kit::{
     UIGestureRecognizer, UIGestureRecognizerDelegate, UIGestureRecognizerState, UIKeyInput,
     UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
     UIKeyboardWillHideNotification, UIKeyboardWillShowNotification, UIPanGestureRecognizer,
-    UIPinchGestureRecognizer, UIResponder, UIRotationGestureRecognizer, UITapGestureRecognizer,
-    UITextAutocorrectionType, UITextInput, UITextInputTraits, UITextPosition, UITextRange,
-    UITextSpellCheckingType, UITouch, UITouchPhase, UITouchType, UITraitEnvironment, UIView,
+    UIPasteboard, UIPinchGestureRecognizer, UIResponder, UIRotationGestureRecognizer,
+    UITapGestureRecognizer, UITextAutocorrectionType, UITextInput, UITextInputTraits,
+    UITextInteraction, UITextInteractionDelegate, UITextInteractionMode, UITextPosition,
+    UITextRange, UITextSelectionRect, UITextSpellCheckingType, UITouch, UITouchPhase, UITouchType,
+    UITraitEnvironment, UIView,
 };
 
 use super::app_state::{self, EventWrapper};
 use super::notification_center::{create_observer, Observers};
-use super::text_input::{MarkedText, TextPosition, TextRange};
+use super::text_input::{MarkedText, TextPosition, TextRange, TextSelectionRect};
+use super::text_layout::{self, TextLayout};
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalPosition;
 use crate::event::{ElementState, Event, Force, Ime, KeyEvent, Touch, TouchPhase, WindowEvent};
@@ -49,6 +52,9 @@ pub struct WinitViewState {
     announcing: Cell<bool>,
     input_delegate: RefCell<Option<Retained<AnyObject>>>,
     tokenizer: RefCell<Option<Retained<AnyObject>>>,
+    /// Where the app draws the field's text, while UIKit's selection works on it.
+    text_layout: RefCell<Option<TextLayout>>,
+    text_interaction: RefCell<Option<Retained<UITextInteraction>>>,
 
     // The soft keyboard's frame in screen space while it is shown.
     keyboard_frame: Cell<Option<CGRect>>,
@@ -358,6 +364,85 @@ declare_class!(
         fn can_become_first_responder(&self) -> bool {
             true
         }
+
+        // The edit menu's actions, which UIKit shows for the selection while its text
+        // interaction is on.
+        #[method(canPerformAction:withSender:)]
+        fn can_perform_action(&self, action: Sel, sender: Option<&AnyObject>) -> bool {
+            let editing = self.ivars().text_interaction.borrow().is_some();
+            let field = self.ivars().field.borrow().field().clone();
+            let selected = field.cursor != field.anchor;
+            let all = field.cursor.min(field.anchor) == 0
+                && field.cursor.max(field.anchor) == field.text.len();
+            if action == sel!(cut:) || action == sel!(copy:) {
+                editing && selected
+            } else if action == sel!(paste:) {
+                editing && unsafe { UIPasteboard::generalPasteboard().hasStrings() }
+            } else if action == sel!(selectAll:) {
+                editing && !field.text.is_empty() && !all
+            } else if action == sel!(select:) {
+                editing && !field.text.is_empty() && !selected
+            } else {
+                unsafe { msg_send![super(self), canPerformAction: action, withSender: sender] }
+            }
+        }
+
+        #[method(copy:)]
+        fn copy(&self, _sender: Option<&AnyObject>) {
+            trace_input!("copy");
+            self.copy_selection();
+        }
+
+        #[method(cut:)]
+        fn cut(&self, _sender: Option<&AnyObject>) {
+            trace_input!("cut");
+            if self.copy_selection() {
+                self.commit(String::new());
+            }
+        }
+
+        // Reading the pasteboard for the edit menu's Paste needs no permission from the user.
+        #[method(paste:)]
+        fn paste(&self, _sender: Option<&AnyObject>) {
+            let text = unsafe { UIPasteboard::generalPasteboard().string() };
+            trace_input!("paste {:?}", text.as_ref().map(|text| text.len()));
+            if let Some(text) = text {
+                self.commit(text.to_string());
+            }
+        }
+
+        #[method(selectAll:)]
+        fn select_all(&self, _sender: Option<&AnyObject>) {
+            trace_input!("selectAll");
+            let len = self.ivars().field.borrow().field().text.len();
+            let edits = self.ivars().field.borrow_mut().select(len, 0);
+            self.send_edits(edits);
+        }
+
+        // Selects the word at the caret.
+        #[method(select:)]
+        fn select(&self, _sender: Option<&AnyObject>) {
+            trace_input!("select");
+            let Some(range) = self.word_at_caret() else { return };
+            let document = self.document();
+            let (start, end) = TextRange::offsets(&range);
+            let (start, end) = (document.field_byte(start as usize), document.field_byte(end as usize));
+            let edits = self.ivars().field.borrow_mut().select(end, start);
+            self.send_edits(edits);
+        }
+    }
+
+    unsafe impl UITextInteractionDelegate for WinitView {
+        // Touches select text only in the field, and a little around it for the handles.
+        #[method(interactionShouldBegin:atPoint:)]
+        fn interaction_should_begin(&self, _interaction: &UITextInteraction, point: CGPoint) -> bool {
+            let layout = self.ivars().text_layout.borrow();
+            let begin = layout
+                .as_ref()
+                .is_some_and(|layout| layout.area.grow(HANDLE_REACH).contains(point.x as _, point.y as _));
+            trace_input!("interactionShouldBegin at {:?}: {begin}", (point.x, point.y));
+            begin
+        }
     }
 
     unsafe impl NSObjectProtocol for WinitView {}
@@ -567,8 +652,17 @@ declare_class!(
             direction: isize,
             offset: isize,
         ) -> Option<Retained<UITextPosition>> {
+            // Up and down keep the column when the app gave its layout.
+            let vertical = (direction == UP || direction == DOWN).then(|| {
+                let lines = if direction == UP { -offset } else { offset };
+                self.with_layout(|layout, text| {
+                    let index = text_layout::char_index(text, TextPosition::offset(position) as usize);
+                    text_layout::offset16(text, layout.vertical(index, lines)) as isize
+                })
+            });
             let offset = if is_backward(direction) { -offset } else { offset };
-            self.position_at(TextPosition::offset(position) + offset)
+            let at = vertical.flatten().unwrap_or(TextPosition::offset(position) + offset);
+            self.position_at(at)
         }
 
         #[method(comparePosition:toPosition:)]
@@ -637,13 +731,35 @@ declare_class!(
         #[method(setBaseWritingDirection:forRange:)]
         fn set_base_writing_direction(&self, _direction: isize, _range: &UITextRange) {}
 
+        // Without the app's layout, every position sits at the cursor area it gave.
         #[method(firstRectForRange:)]
-        fn first_rect_for_range(&self, _range: &UITextRange) -> CGRect {
-            self.ivars().ime_cursor_area.get()
+        fn first_rect_for_range(&self, range: &UITextRange) -> CGRect {
+            let (start, end) = TextRange::offsets(range);
+            let first = self.with_layout(|layout, text| {
+                let (start, end) = (
+                    text_layout::char_index(text, start as usize),
+                    text_layout::char_index(text, end as usize),
+                );
+                match layout.selection_rects(start, end).first() {
+                    Some(line) => Some(line.rect),
+                    None => layout.caret(start),
+                }
+            });
+            match first.flatten() {
+                Some(rect) => cg_rect(rect),
+                None => self.ivars().ime_cursor_area.get(),
+            }
         }
 
         #[method(caretRectForPosition:)]
-        fn caret_rect_for_position(&self, _position: &UITextPosition) -> CGRect {
+        fn caret_rect_for_position(&self, position: &UITextPosition) -> CGRect {
+            let offset = TextPosition::offset(position) as usize;
+            let caret = self.with_layout(|layout, text| {
+                layout.caret(text_layout::char_index(text, offset))
+            });
+            if let Some(Some(caret)) = caret {
+                return cg_rect(caret);
+            }
             let area = self.ivars().ime_cursor_area.get();
             CGRect {
                 origin: CGPoint { x: area.origin.x + area.size.width, y: area.origin.y },
@@ -652,29 +768,56 @@ declare_class!(
         }
 
         #[method_id(selectionRectsForRange:)]
-        fn selection_rects_for_range(&self, _range: &UITextRange) -> Retained<NSArray<AnyObject>> {
-            NSArray::new()
+        fn selection_rects_for_range(&self, range: &UITextRange) -> Retained<NSArray<UITextSelectionRect>> {
+            let (start, end) = TextRange::offsets(range);
+            let lines = self.with_layout(|layout, text| {
+                layout.selection_rects(
+                    text_layout::char_index(text, start as usize),
+                    text_layout::char_index(text, end as usize),
+                )
+            });
+            let mtm = MainThreadMarker::from(self);
+            NSArray::from_vec(
+                lines
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|line| TextSelectionRect::new(mtm, line))
+                    .collect(),
+            )
         }
 
         #[method_id(closestPositionToPoint:)]
-        fn closest_position_to_point(&self, _point: CGPoint) -> Option<Retained<UITextPosition>> {
-            let len = self.document().selection16().1 as isize;
-            self.position_at(len)
+        fn closest_position_to_point(&self, point: CGPoint) -> Option<Retained<UITextPosition>> {
+            let closest = self.with_layout(|layout, text| {
+                text_layout::offset16(text, layout.closest(point.x as _, point.y as _))
+            });
+            let at = closest.unwrap_or_else(|| self.document().selection16().1);
+            self.position_at(at as isize)
         }
 
         #[method_id(closestPositionToPoint:withinRange:)]
         fn closest_position_within_range(
             &self,
-            _point: CGPoint,
+            point: CGPoint,
             range: &UITextRange,
         ) -> Option<Retained<UITextPosition>> {
-            self.position_at(TextRange::offsets(range).1)
+            let (start, end) = TextRange::offsets(range);
+            let closest = self.with_layout(|layout, text| {
+                text_layout::offset16(text, layout.closest(point.x as _, point.y as _)) as isize
+            });
+            self.position_at(closest.map_or(end, |at| at.clamp(start, end)))
         }
 
         #[method_id(characterRangeAtPoint:)]
-        fn character_range_at_point(&self, _point: CGPoint) -> Option<Retained<UITextRange>> {
-            let len = self.document().selection16().1 as isize;
-            Some(TextRange::new(MainThreadMarker::from(self), len, len))
+        fn character_range_at_point(&self, point: CGPoint) -> Option<Retained<UITextRange>> {
+            let range = self.with_layout(|layout, text| {
+                let index = layout.char_at(point.x as _, point.y as _)?;
+                Some((text_layout::offset16(text, index), text_layout::offset16(text, index + 1)))
+            });
+            let len = self.document().selection16().1;
+            range.unwrap_or(Some((len, len))).map(|(start, end)| {
+                TextRange::new(MainThreadMarker::from(self), start as isize, end as isize)
+            })
         }
     }
 );
@@ -701,6 +844,8 @@ impl WinitView {
             announcing: Cell::new(false),
             input_delegate: RefCell::new(None),
             tokenizer: RefCell::new(None),
+            text_layout: RefCell::new(None),
+            text_interaction: RefCell::new(None),
 
             keyboard_frame: Cell::new(None),
             keyboard_observers: RefCell::new(None),
@@ -941,6 +1086,102 @@ impl WinitView {
         }
     }
 
+    /// Turns UIKit's own selection on for the field drawn at `layout`, or off. The layout
+    /// must have a box for each char of the field's text and one for the end.
+    pub(crate) fn set_text_layout(&self, layout: Option<TextLayout>) {
+        let moved = {
+            let mut current = self.ivars().text_layout.borrow_mut();
+            let moved = current.is_some() && *current != layout;
+            *current = layout;
+            moved
+        };
+        let on = self.ivars().text_layout.borrow().is_some();
+        let interaction = self.ivars().text_interaction.borrow().clone();
+        match (on, interaction) {
+            (true, None) => {
+                trace_input!("text interaction on");
+                let mtm = MainThreadMarker::from(self);
+                let interaction = unsafe {
+                    UITextInteraction::textInteractionForMode(UITextInteractionMode::Editable, mtm)
+                };
+                let before: Retained<NSArray<UIGestureRecognizer>> =
+                    unsafe { msg_send_id![self, gestureRecognizers] };
+                unsafe {
+                    let delegate: &ProtocolObject<dyn UITextInteractionDelegate> =
+                        ProtocolObject::from_ref(self);
+                    interaction.setDelegate(Some(delegate));
+                    let _: () = msg_send![&interaction, setTextInput: self];
+                    let _: () = msg_send![self, addInteraction: &*interaction];
+                }
+                // A tap the interaction is still deciding on reaches the app at once, so
+                // the app's own taps, such as on a send button, are not held back.
+                let after: Retained<NSArray<UIGestureRecognizer>> =
+                    unsafe { msg_send_id![self, gestureRecognizers] };
+                for recognizer in after.iter() {
+                    if !before.iter().any(|old| std::ptr::eq(old, recognizer)) {
+                        unsafe { recognizer.setDelaysTouchesEnded(false) };
+                    }
+                }
+                *self.ivars().text_interaction.borrow_mut() = Some(interaction);
+            },
+            (false, Some(interaction)) => {
+                trace_input!("text interaction off");
+                unsafe {
+                    let _: () = msg_send![self, removeInteraction: &*interaction];
+                    let none: Option<&AnyObject> = None;
+                    let _: () = msg_send![&interaction, setTextInput: none];
+                }
+                *self.ivars().text_interaction.borrow_mut() = None;
+            },
+            (true, Some(_)) if moved => {
+                // The text moved under the selection, as in a scroll: redraw it there.
+                let interactions: Retained<NSArray<AnyObject>> =
+                    unsafe { msg_send_id![self, interactions] };
+                for interaction in interactions.iter() {
+                    let update = sel!(setNeedsSelectionUpdate);
+                    if unsafe { msg_send![interaction, respondsToSelector: update] } {
+                        let _: () = unsafe { msg_send![interaction, setNeedsSelectionUpdate] };
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    /// Runs `f` on the app's layout and the field's text, if the layout fits the text and
+    /// nothing is being composed.
+    fn with_layout<T>(&self, f: impl FnOnce(&TextLayout, &str) -> T) -> Option<T> {
+        let layout = self.ivars().text_layout.borrow();
+        let layout = layout.as_ref()?;
+        if !self.ivars().marked_text.borrow().text.is_empty() {
+            return None;
+        }
+        let field = self.ivars().field.borrow();
+        let text = &field.field().text;
+        (text.chars().count() == layout.chars()).then(|| f(layout, text))
+    }
+
+    /// Puts the selected text on the pasteboard; false with nothing selected.
+    fn copy_selection(&self) -> bool {
+        let field = self.ivars().field.borrow().field().clone();
+        let (low, high) = (field.cursor.min(field.anchor), field.cursor.max(field.anchor));
+        let Some(selected) = field.text.get(low..high).filter(|text| !text.is_empty()) else {
+            return false;
+        };
+        unsafe { UIPasteboard::generalPasteboard().setString(Some(&NSString::from_str(selected))) };
+        true
+    }
+
+    /// The word around the caret, as the keyboard's tokenizer finds it.
+    fn word_at_caret(&self) -> Option<Retained<UITextRange>> {
+        let caret = self.position_at(self.document().selection16().0 as isize)?;
+        let tokenizer: Retained<AnyObject> = unsafe { msg_send_id![self, tokenizer] };
+        // UITextGranularityWord, then UITextStorageDirectionBackward and Forward.
+        [1isize, 0].into_iter().find_map(|direction| unsafe {
+            msg_send_id![&tokenizer, rangeEnclosingPosition: &*caret, withGranularity: 1isize, inDirection: direction]
+        })
+    }
+
     fn send_edits(&self, edits: Vec<ImeEdit>) {
         self.send_ime(edits.into_iter().map(|edit| match edit {
             ImeEdit::Delete { before, after } => {
@@ -1079,7 +1320,21 @@ impl WinitView {
 
 /// Whether a `UITextLayoutDirection` points back in the text (left or up).
 fn is_backward(direction: isize) -> bool {
-    direction == 3 || direction == 4
+    direction == 3 || direction == UP
+}
+
+/// `UITextLayoutDirection` up and down.
+const UP: isize = 4;
+const DOWN: isize = 5;
+
+/// How far outside the field's text a touch still selects, for the handles that stick out.
+const HANDLE_REACH: f64 = 24.0;
+
+fn cg_rect(rect: text_layout::Rect) -> CGRect {
+    CGRect {
+        origin: CGPoint { x: rect.x as _, y: rect.y as _ },
+        size: CGSize { width: rect.width as _, height: rect.height as _ },
+    }
 }
 
 /// The frame a keyboard notification says the keyboard ends at, in screen space.
