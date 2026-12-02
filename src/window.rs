@@ -840,8 +840,8 @@ impl Window {
     ///
     /// ## Platform-specific
     ///
-    /// - **iOS:** Can only be called on the main thread. The view's [safe area] and the docked
-    ///   soft keyboard.
+    /// - **iOS:** Can only be called on the main thread. The view's [safe area] and the docked soft
+    ///   keyboard.
     /// - **Android:** System bars, display cutouts and the soft keyboard.
     /// - **Others:** Always zero.
     ///
