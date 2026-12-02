@@ -5,8 +5,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_foundation::{
-    CGFloat, CGPoint, CGRect, CGSize, MainThreadMarker, NSArray, NSObject, NSRange, NSSet,
-    NSString,
+    CGFloat, CGPoint, CGRect, CGSize, MainThreadMarker, NSArray, NSObject, NSRange, NSSet, NSString,
 };
 use objc2_ui_kit::{
     UICoordinateSpace, UIEvent, UIForceTouchCapability, UIGestureRecognizer,
