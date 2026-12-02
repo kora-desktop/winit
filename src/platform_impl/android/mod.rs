@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::hash::Hash;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use crate::event::{self, Force, InnerSizeWriter, StartCause};
 use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
 use crate::keyboard::{Key, KeyLocation, NamedKey};
 use crate::platform::pump_events::PumpStatus;
-use crate::platform_impl::Fullscreen;
+use crate::platform_impl::{android_ime as ime, Fullscreen};
 use crate::window::{
     self, CursorGrabMode, CustomCursor, CustomCursorSource, ImePurpose, ResizeDirection, Theme,
     WindowButtons, WindowLevel,
@@ -37,6 +37,10 @@ pub(crate) use crate::cursor::{
 pub(crate) use crate::icon::NoIcon as PlatformIcon;
 
 static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
+/// Set while the app takes no text input; the soft keyboard's text events are dropped then.
+static IME_DISABLED: AtomicBool = AtomicBool::new(false);
+/// Counts the times the window cleared the soft keyboard's text.
+static IME_RESETS: AtomicUsize = AtomicUsize::new(0);
 
 /// Returns the minimum `Option<Duration>`, taking into account that `None`
 /// equates to an infinite timeout, not a zero timeout (so can't just use
@@ -147,10 +151,10 @@ pub struct EventLoop<T: 'static> {
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
-    /// What the soft keyboard's text already gave the app as commits.
-    ime_committed: String,
-    /// Whether the app is showing a preedit from the soft keyboard.
-    ime_preedit: bool,
+    /// The soft keyboard's text, as the app has it.
+    ime: ime::ImeText,
+    /// The `IME_RESETS` count that `ime` started from.
+    ime_resets: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -207,8 +211,8 @@ impl<T: 'static> EventLoop<T> {
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
-            ime_committed: String::new(),
-            ime_preedit: false,
+            ime: Default::default(),
+            ime_resets: 0,
         })
     }
 
@@ -491,15 +495,18 @@ impl<T: 'static> EventLoop<T> {
                     },
                 }
             },
-            InputEvent::TextEvent(state) => self.handle_text_event(android_app, state, callback),
+            InputEvent::TextEvent(state) => self.handle_text_event(state, callback),
             InputEvent::TextAction(action) => {
                 let (keycode, key) = match action {
                     TextInputAction::None => return input_status,
                     TextInputAction::Next => (Keycode::Tab, NamedKey::Tab),
                     _ => (Keycode::Enter, NamedKey::Enter),
                 };
+                // The keyboard ends its composition after the action, if at all.
+                let mut edits = self.ime_resets();
+                edits.extend(self.ime.commit_preedit());
                 let window_id = window::WindowId(WindowId);
-                for event in key_taps(keycode, key) {
+                for event in ime_events(edits).into_iter().chain(key_taps(keycode, key)) {
                     callback(event::Event::WindowEvent { window_id, event }, self.window_target());
                 }
             },
@@ -511,94 +518,30 @@ impl<T: 'static> EventLoop<T> {
         input_status
     }
 
+    /// Forgets the soft keyboard's text if the window cleared it since.
+    fn ime_resets(&mut self) -> Vec<ime::ImeEdit> {
+        let resets = IME_RESETS.load(Ordering::Relaxed);
+        if resets == self.ime_resets {
+            return Vec::new();
+        }
+        self.ime_resets = resets;
+        self.ime.reset()
+    }
+
     /// Turns the soft keyboard's text state into IME events.
-    ///
-    /// The keyboard edits its own copy of the text. Text outside the composing region is
-    /// committed once; text that the keyboard took back is sent as Backspace presses. Once
-    /// nothing is being composed, the keyboard's copy is cleared, so a Backspace on an empty
-    /// copy reaches the app as a key event.
-    fn handle_text_event<F>(
-        &mut self,
-        android_app: &AndroidApp,
-        state: &TextInputState,
-        callback: &mut F,
-    ) where
+    fn handle_text_event<F>(&mut self, state: &TextInputState, callback: &mut F)
+    where
         F: FnMut(event::Event<T>, &RootAEL),
     {
-        let text = state.text.as_str();
-        let byte_at = |index: usize| {
-            text.char_indices().nth(index).map(|(byte, _)| byte).unwrap_or(text.len())
-        };
-        let compose = state
-            .compose_region
-            .map(|span| (span.start.min(span.end), span.start.max(span.end)))
-            .filter(|(start, end)| start < end)
-            .map(|(start, end)| (byte_at(start), byte_at(end)));
-
-        let (stable, preedit) = match compose {
-            Some((start, end)) => {
-                ([&text[..start], &text[end..]].concat(), Some((&text[start..end], start)))
-            },
-            None => (text.to_owned(), None),
-        };
-
-        let common = self
-            .ime_committed
-            .char_indices()
-            .zip(stable.chars())
-            .find(|((_, sent), new)| sent != new)
-            .map(|((byte, _), _)| byte)
-            .unwrap_or_else(|| self.ime_committed.len().min(stable.len()));
-        let removed = self.ime_committed[common..].chars().count();
-        let added = &stable[common..];
+        let mut edits = self.ime_resets();
+        if !IME_DISABLED.load(Ordering::Relaxed) {
+            let compose = state.compose_region.map(|span| (span.start, span.end));
+            edits.extend(self.ime.update(&state.text, state.selection.end, compose));
+        }
+        debug!("soft keyboard text {state:?}: {edits:?}");
 
         let window_id = window::WindowId(WindowId);
-        let mut events = Vec::new();
-        let mut send = |event| events.push(event);
-
-        if (removed > 0 || !added.is_empty()) && self.ime_preedit {
-            send(event::WindowEvent::Ime(event::Ime::Preedit(String::new(), None)));
-            self.ime_preedit = false;
-        }
-
-        for _ in 0..removed {
-            key_taps(Keycode::Del, NamedKey::Backspace).for_each(&mut send);
-        }
-
-        if !added.is_empty() {
-            send(event::WindowEvent::Ime(event::Ime::Commit(added.to_owned())));
-        }
-
-        match preedit {
-            Some((preedit, start)) => {
-                let cursor =
-                    byte_at(state.selection.end).clamp(start, start + preedit.len()) - start;
-                send(event::WindowEvent::Ime(event::Ime::Preedit(
-                    preedit.to_owned(),
-                    Some((cursor, cursor)),
-                )));
-                self.ime_preedit = true;
-                self.ime_committed = stable;
-            },
-            None => {
-                if self.ime_preedit {
-                    send(event::WindowEvent::Ime(event::Ime::Preedit(String::new(), None)));
-                    self.ime_preedit = false;
-                }
-
-                self.ime_committed.clear();
-
-                if !text.is_empty() {
-                    android_app.set_text_input_state(TextInputState {
-                        text: String::new(),
-                        selection: TextSpan { start: 0, end: 0 },
-                        compose_region: None,
-                    });
-                }
-            },
-        }
-
-        for event in events {
+        for event in ime_events(edits) {
             callback(event::Event::WindowEvent { window_id, event }, self.window_target());
         }
     }
@@ -1039,10 +982,19 @@ impl Window {
 
     pub fn set_ime_allowed(&self, allowed: bool) {
         // Explicit flags: an implicit hide leaves a keyboard the user opened on screen.
+        IME_DISABLED.store(!allowed, Ordering::Relaxed);
         if allowed {
             self.app.show_soft_input(false);
         } else {
             self.app.hide_soft_input(false);
+            // The next input starts empty. The keyboard applies this later on its own thread
+            // and drops keys it took in between, so it is only done while no input takes text.
+            self.app.set_text_input_state(TextInputState {
+                text: String::new(),
+                selection: TextSpan { start: 0, end: 0 },
+                compose_region: None,
+            });
+            IME_RESETS.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -1265,6 +1217,23 @@ impl VideoModeHandle {
     pub fn monitor(&self) -> MonitorHandle {
         self.monitor.clone()
     }
+}
+
+/// The window events for soft keyboard edits.
+fn ime_events(edits: Vec<ime::ImeEdit>) -> Vec<event::WindowEvent> {
+    let mut events = Vec::new();
+    for edit in edits {
+        match edit {
+            ime::ImeEdit::Backspace => events.extend(key_taps(Keycode::Del, NamedKey::Backspace)),
+            ime::ImeEdit::Commit(text) => {
+                events.push(event::WindowEvent::Ime(event::Ime::Commit(text)))
+            },
+            ime::ImeEdit::Preedit(text, cursor) => {
+                events.push(event::WindowEvent::Ime(event::Ime::Preedit(text, cursor)))
+            },
+        }
+    }
+    events
 }
 
 /// A press and release of `key`, for what the soft keyboard sends as text edits or actions.
