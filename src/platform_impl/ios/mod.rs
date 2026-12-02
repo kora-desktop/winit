@@ -5,6 +5,7 @@ mod event_loop;
 mod monitor;
 mod notification_center;
 mod text_input;
+pub(crate) mod text_layout;
 mod view;
 mod view_controller;
 mod window;

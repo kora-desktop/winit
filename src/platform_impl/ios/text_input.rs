@@ -4,8 +4,10 @@
 //! keyboard sees is only the marked text.
 use objc2::rc::Retained;
 use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
-use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol};
-use objc2_ui_kit::{UITextPosition, UITextRange};
+use objc2_foundation::{CGPoint, CGRect, CGSize, MainThreadMarker, NSObject, NSObjectProtocol};
+use objc2_ui_kit::{UITextPosition, UITextRange, UITextSelectionRect};
+
+use super::text_layout::SelectionRect;
 
 declare_class!(
     pub(crate) struct TextPosition;
@@ -87,6 +89,62 @@ impl TextRange {
         } else {
             (0, 0)
         }
+    }
+}
+
+declare_class!(
+    /// A line of a selection, as UIKit draws it.
+    pub(crate) struct TextSelectionRect;
+
+    unsafe impl ClassType for TextSelectionRect {
+        #[inherits(NSObject)]
+        type Super = UITextSelectionRect;
+        type Mutability = mutability::MainThreadOnly;
+        const NAME: &'static str = "WinitTextSelectionRect";
+    }
+
+    impl DeclaredClass for TextSelectionRect {
+        type Ivars = SelectionRect;
+    }
+
+    unsafe impl TextSelectionRect {
+        #[method(rect)]
+        fn rect(&self) -> CGRect {
+            let rect = self.ivars().rect;
+            CGRect {
+                origin: CGPoint { x: rect.x as _, y: rect.y as _ },
+                size: CGSize { width: rect.width as _, height: rect.height as _ },
+            }
+        }
+
+        // NSWritingDirectionLeftToRight
+        #[method(writingDirection)]
+        fn writing_direction(&self) -> isize {
+            0
+        }
+
+        #[method(containsStart)]
+        fn contains_start(&self) -> bool {
+            self.ivars().contains_start
+        }
+
+        #[method(containsEnd)]
+        fn contains_end(&self) -> bool {
+            self.ivars().contains_end
+        }
+
+        #[method(isVertical)]
+        fn is_vertical(&self) -> bool {
+            false
+        }
+    }
+);
+
+impl TextSelectionRect {
+    pub(crate) fn new(mtm: MainThreadMarker, rect: SelectionRect) -> Retained<UITextSelectionRect> {
+        let this = mtm.alloc::<Self>().set_ivars(rect);
+        let this: Retained<Self> = unsafe { msg_send_id![super(this), init] };
+        Retained::into_super(this)
     }
 }
 

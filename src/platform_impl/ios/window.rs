@@ -400,6 +400,7 @@ impl Inner {
             }
         } else {
             self.view.clear_marked_text();
+            self.view.set_text_layout(None);
             unsafe {
                 self.view.resignFirstResponder();
             }
@@ -414,6 +415,21 @@ impl Inner {
                 anchor: surrounding.anchor,
             });
         }
+    }
+
+    pub fn set_ime_text_layout(&self, layout: Option<crate::window::ImeTextLayout>) {
+        use super::text_layout::{Rect, TextLayout};
+
+        let scale_factor = self.scale_factor();
+        let rect = |rect: &crate::window::ImeRect| {
+            let position = rect.position.to_logical::<f64>(scale_factor);
+            let size = rect.size.to_logical::<f64>(scale_factor);
+            Rect { x: position.x, y: position.y, width: size.width, height: size.height }
+        };
+        self.view.set_text_layout(layout.map(|layout| TextLayout {
+            area: rect(&layout.area),
+            boxes: layout.boxes.iter().map(rect).collect(),
+        }));
     }
 
     pub fn set_ime_purpose(&self, _purpose: ImePurpose) {
