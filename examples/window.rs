@@ -447,6 +447,12 @@ impl ApplicationHandler<UserEvent> for Application {
                 Ime::Commit(text) => {
                     info!("Committed: {}", text);
                 },
+                Ime::DeleteSurrounding { before_bytes, after_bytes } => {
+                    info!("Delete {before_bytes} bytes before and {after_bytes} after the cursor");
+                },
+                Ime::Select { cursor, anchor } => {
+                    info!("Select from {anchor} to {cursor}");
+                },
                 Ime::Disabled => info!("IME disabled for Window={window_id:?}"),
             },
             WindowEvent::PinchGesture { delta, .. } => {

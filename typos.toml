@@ -5,3 +5,6 @@ ptd = "ptd"                         # From windows_sys::Win32::System::Com::FORM
 TME_LEAVE = "TME_LEAVE"             # From windows_sys::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE
 requestor = "requestor"             # From x11_dl::xlib::XSelectionEvent { requestor ..}
 XF86_Calculater = "XF86_Calculater" # From xkbcommon_dl::keysyms::XF86_Calculater
+
+[default.extend-words]
+teh = "teh" # A misspelling the autocorrection tests type on purpose
