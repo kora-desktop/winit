@@ -20,8 +20,8 @@ use crate::error;
 use crate::error::EventLoopError;
 use crate::event::{self, Force, InnerSizeWriter, StartCause};
 use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
-use crate::platform::pump_events::PumpStatus;
 use crate::keyboard::{Key, KeyLocation, NamedKey};
+use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::Fullscreen;
 use crate::window::{
     self, CursorGrabMode, CustomCursor, CustomCursorSource, ImePurpose, ResizeDirection, Theme,
@@ -565,7 +565,8 @@ impl<T: 'static> EventLoop<T> {
 
         match preedit {
             Some((preedit, start)) => {
-                let cursor = byte_at(state.selection.end).clamp(start, start + preedit.len()) - start;
+                let cursor =
+                    byte_at(state.selection.end).clamp(start, start + preedit.len()) - start;
                 send(event::WindowEvent::Ime(event::Ime::Preedit(
                     preedit.to_owned(),
                     Some((cursor, cursor)),
