@@ -117,6 +117,8 @@ jobs:
            # and takes wasm-bindgen down with it.
            cargo update -p js-sys --precise 0.3.82
            cargo update -p wasm-bindgen --precise 0.2.105
+           # ahash 0.8.15 pulls getrandom 0.4, which needs edition 2024 (Rust 1.85).
+           cargo update -p ahash --precise 0.8.11
 
     - name: Install GCC Multilib
       if: (matrix.platform.os == 'ubuntu-latest') && contains(matrix.platform.target, 'i686')
