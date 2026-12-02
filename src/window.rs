@@ -1439,6 +1439,38 @@ impl Window {
         let _ = surrounding;
     }
 
+    /// Tells the platform where the focused field draws the text last passed to
+    /// [`Window::set_ime_surrounding_text`], so the platform's own selection can work on it:
+    /// a long press selects a word, handles and a magnifier move its ends, and the system's
+    /// edit menu cuts, copies, pastes and selects all. Call it after each
+    /// [`Window::set_ime_surrounding_text`] and whenever the text moves, such as on a scroll.
+    /// Pass `None` to keep the platform's selection off, and leave selecting to the app.
+    ///
+    /// Selections made this way arrive as [`Ime::Select`]; text pasted or cut from the menu
+    /// as [`Ime::Commit`], which replaces the selection.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **iOS:** Attaches a `UITextInteraction` to the view for touches inside
+    ///   [`ImeTextLayout::area`], and answers its geometry from the layout. The edit menu's Paste
+    ///   reads the pasteboard without iOS asking the user to allow it.
+    /// - **Others:** Unsupported.
+    ///
+    /// [`Ime::Select`]: crate::event::Ime::Select
+    /// [`Ime::Commit`]: crate::event::Ime::Commit
+    #[inline]
+    pub fn set_ime_text_layout(&self, layout: Option<&ImeTextLayout>) {
+        let _span = tracing::debug_span!("winit::Window::set_ime_text_layout").entered();
+
+        #[cfg(ios_platform)]
+        {
+            let layout = layout.cloned();
+            self.window.maybe_queue_on_main(move |w| w.set_ime_text_layout(layout));
+        }
+        #[cfg(not(ios_platform))]
+        let _ = layout;
+    }
+
     /// Brings the window to the front and sets input focus. Has no effect if the window is
     /// already in focus, minimized, or not visible.
     ///
@@ -1861,6 +1893,36 @@ pub struct ImeSurroundingText {
     /// The byte offset of the selection's other end in `text`, or `cursor` when
     /// nothing is selected.
     pub anchor: usize,
+}
+
+/// Where the focused field draws its surrounding text, for [`Window::set_ime_text_layout`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImeTextLayout {
+    /// The part of the window where the field shows its text. Touches there select it, and
+    /// selection drawn by the platform is cut to it.
+    pub area: ImeRect,
+    /// The box of each `char` of the surrounding text, in order, followed by the caret after
+    /// the last char: one more box than the text has chars. A line break's box is the caret
+    /// at the end of its line, and a char out of sight may have an empty box beyond `area`.
+    pub boxes: Vec<ImeRect>,
+}
+
+/// A rectangle in a window, for [`ImeTextLayout`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImeRect {
+    /// The top left corner.
+    pub position: Position,
+    /// The width and height.
+    pub size: Size,
+}
+
+impl Default for ImeRect {
+    fn default() -> Self {
+        Self {
+            position: Position::Physical(PhysicalPosition::new(0, 0)),
+            size: Size::Physical(PhysicalSize::new(0, 0)),
+        }
+    }
 }
 
 /// Defines the orientation that a window resize will be performed.
