@@ -53,6 +53,13 @@ pub struct WinitViewState {
     keyboard_observers: RefCell<Option<Observers>>,
 }
 
+/// Logs what the keyboard asks of the text input, to see how it edits the text.
+macro_rules! trace_input {
+    ($($arg:tt)*) => {
+        tracing::debug!(target: "winit::ios::text_input", $($arg)*)
+    };
+}
+
 declare_class!(
     pub(crate) struct WinitView;
 
@@ -345,6 +352,20 @@ declare_class!(
             app_state::handle_nonuser_event(mtm, gesture_event);
         }
 
+        // Shows which optional text input methods UIKit looks for.
+        #[method(respondsToSelector:)]
+        fn responds_to_selector(&self, selector: objc2::runtime::Sel) -> bool {
+            let responds: bool = unsafe { msg_send![super(self), respondsToSelector: selector] };
+            let name = selector.name();
+            if ["ext", "orrect", "eplace", "nsert", "uggest", "lternative", "ange"]
+                .iter()
+                .any(|part| name.contains(part))
+            {
+                trace_input!("respondsToSelector {name} {responds}");
+            }
+            responds
+        }
+
         #[method(canBecomeFirstResponder)]
         fn can_become_first_responder(&self) -> bool {
             true
@@ -371,6 +392,7 @@ declare_class!(
 
         #[method(insertText:)]
         fn insert_text(&self, text: &NSString) {
+            trace_input!("insertText {:?}", text.to_string());
             if self.ivars().marked_text.borrow().text.is_empty() {
                 let field = self.ivars().field.borrow().field().clone();
                 let (low, high) = (field.cursor.min(field.anchor), field.cursor.max(field.anchor));
@@ -384,6 +406,7 @@ declare_class!(
 
         #[method(deleteBackward)]
         fn delete_backward(&self) {
+            trace_input!("deleteBackward");
             {
                 let mut ime = self.ivars().field.borrow_mut();
                 let field = ime.field().clone();
@@ -403,12 +426,14 @@ declare_class!(
     unsafe impl UITextInput for WinitView {
         #[method_id(textInRange:)]
         fn text_in_range(&self, range: &UITextRange) -> Option<Retained<NSString>> {
+            trace_input!("textInRange {:?}", TextRange::offsets(range));
             let (start, end) = TextRange::offsets(range);
             Some(NSString::from_str(&self.document().slice16(start as usize, end as usize)))
         }
 
         #[method(replaceRange:withText:)]
         fn replace_range(&self, range: &UITextRange, text: &NSString) {
+            trace_input!("replaceRange {:?} withText {:?}", TextRange::offsets(range), text.to_string());
             if !self.ivars().marked_text.borrow().text.is_empty() {
                 return self.commit(text.to_string());
             }
@@ -437,6 +462,7 @@ declare_class!(
 
         #[method(setSelectedTextRange:)]
         fn set_selected_text_range(&self, range: Option<&UITextRange>) {
+            trace_input!("setSelectedTextRange {:?}", range.map(TextRange::offsets));
             let document = self.document();
             let mut marked = self.ivars().marked_text.borrow_mut();
             if !marked.text.is_empty() {
@@ -473,6 +499,7 @@ declare_class!(
 
         #[method(setMarkedText:selectedRange:)]
         fn set_marked_text(&self, text: Option<&NSString>, selected: NSRange) {
+            trace_input!("setMarkedText {:?} {:?}", text.map(|text| text.to_string()), (selected.location, selected.length));
             let (preedit, cursor) = {
                 let mut marked = self.ivars().marked_text.borrow_mut();
                 marked.text = text.map(|text| text.to_string()).unwrap_or_default();
@@ -489,6 +516,7 @@ declare_class!(
 
         #[method(unmarkText)]
         fn unmark_text(&self) {
+            trace_input!("unmarkText");
             let text = std::mem::take(&mut self.ivars().marked_text.borrow_mut().text);
             if !text.is_empty() {
                 self.commit(text);
@@ -890,6 +918,7 @@ impl WinitView {
     pub(crate) fn set_surrounding_text(&self, field: Field) {
         let changed = self.ivars().field.borrow_mut().surrounding(field).is_some();
         let delegate = self.ivars().input_delegate.borrow().clone();
+        trace_input!("surrounding text changed by the app: {changed}");
         if let (true, Some(delegate)) = (changed, delegate) {
             unsafe {
                 let _: () = msg_send![&delegate, selectionWillChange: self];
