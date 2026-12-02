@@ -9,12 +9,16 @@ mod android;
 mod ime_text;
 #[cfg(ios_platform)]
 mod ios;
+// Where the app draws its text, for UIKit's selection; its tests run on any host.
 #[cfg(any(x11_platform, wayland_platform))]
 mod linux;
 #[cfg(macos_platform)]
 mod macos;
 #[cfg(orbital_platform)]
 mod orbital;
+#[cfg(all(test, not(ios_platform)))]
+#[path = "ios/text_layout.rs"]
+mod text_layout;
 #[cfg(web_platform)]
 mod web;
 #[cfg(windows_platform)]
