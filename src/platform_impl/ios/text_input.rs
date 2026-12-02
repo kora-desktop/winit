@@ -103,14 +103,6 @@ impl MarkedText {
         self.text.encode_utf16().count() as isize
     }
 
-    /// The text between two UTF-16 offsets.
-    pub fn slice(&self, start: isize, end: isize) -> String {
-        let units: Vec<u16> = self.text.encode_utf16().collect();
-        let end = end.clamp(0, units.len() as isize) as usize;
-        let start = (start.max(0) as usize).min(end);
-        String::from_utf16_lossy(&units[start..end])
-    }
-
     /// The UTF-8 byte offset of a UTF-16 offset.
     pub fn byte_offset(&self, offset: isize) -> usize {
         let mut units = 0;
