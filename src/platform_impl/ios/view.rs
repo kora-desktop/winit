@@ -357,7 +357,7 @@ declare_class!(
         fn responds_to_selector(&self, selector: objc2::runtime::Sel) -> bool {
             let responds: bool = unsafe { msg_send![super(self), respondsToSelector: selector] };
             let name = selector.name();
-            if ["ext", "orrect", "eplace", "nsert", "uggest", "lternative", "ange"]
+            if ["ext", "orrect", "eplace", "nsert", "Suggest", "suggest", "lternative", "ange"]
                 .iter()
                 .any(|part| name.contains(part))
             {
