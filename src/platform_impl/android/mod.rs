@@ -22,13 +22,12 @@ use crate::event::{self, Force, InnerSizeWriter, StartCause};
 use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
 use crate::keyboard::{Key, KeyLocation, NamedKey};
 use crate::platform::pump_events::PumpStatus;
-use crate::platform_impl::Fullscreen;
+use crate::platform_impl::{android_ime as ime, Fullscreen};
 use crate::window::{
     self, CursorGrabMode, CustomCursor, CustomCursorSource, ImePurpose, ResizeDirection, Theme,
     WindowButtons, WindowLevel,
 };
 
-mod ime;
 mod keycodes;
 
 pub(crate) use crate::cursor::{
@@ -1214,7 +1213,9 @@ fn ime_events(edits: Vec<ime::ImeEdit>) -> Vec<event::WindowEvent> {
     for edit in edits {
         match edit {
             ime::ImeEdit::Backspace => events.extend(key_taps(Keycode::Del, NamedKey::Backspace)),
-            ime::ImeEdit::Commit(text) => events.push(event::WindowEvent::Ime(event::Ime::Commit(text))),
+            ime::ImeEdit::Commit(text) => {
+                events.push(event::WindowEvent::Ime(event::Ime::Commit(text)))
+            },
             ime::ImeEdit::Preedit(text, cursor) => {
                 events.push(event::WindowEvent::Ime(event::Ime::Preedit(text, cursor)))
             },
