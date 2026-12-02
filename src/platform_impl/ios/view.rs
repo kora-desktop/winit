@@ -432,19 +432,6 @@ declare_class!(
         }
     }
 
-    unsafe impl UITextInteractionDelegate for WinitView {
-        // Touches select text only in the field, and a little around it for the handles.
-        #[method(interactionShouldBegin:atPoint:)]
-        fn interaction_should_begin(&self, _interaction: &UITextInteraction, point: CGPoint) -> bool {
-            let layout = self.ivars().text_layout.borrow();
-            let begin = layout
-                .as_ref()
-                .is_some_and(|layout| layout.area.grow(HANDLE_REACH).contains(point.x as _, point.y as _));
-            trace_input!("interactionShouldBegin at {:?}: {begin}", (point.x, point.y));
-            begin
-        }
-    }
-
     unsafe impl NSObjectProtocol for WinitView {}
 
     unsafe impl UIGestureRecognizerDelegate for WinitView {
@@ -820,6 +807,21 @@ declare_class!(
             })
         }
     }
+
+    // After NSObjectProtocol, which it inherits: adding a protocol the class already
+    // conforms to fails.
+    unsafe impl UITextInteractionDelegate for WinitView {
+        // Touches select text only in the field, and a little around it for the handles.
+        #[method(interactionShouldBegin:atPoint:)]
+        fn interaction_should_begin(&self, _interaction: &UITextInteraction, point: CGPoint) -> bool {
+            let layout = self.ivars().text_layout.borrow();
+            let begin = layout
+                .as_ref()
+                .is_some_and(|layout| layout.area.grow(HANDLE_REACH).contains(point.x as _, point.y as _));
+            trace_input!("interactionShouldBegin at {:?}: {begin}", (point.x, point.y));
+            begin
+        }
+    }
 );
 
 impl WinitView {
@@ -1104,7 +1106,8 @@ impl WinitView {
                 let interaction = unsafe {
                     UITextInteraction::textInteractionForMode(UITextInteractionMode::Editable, mtm)
                 };
-                let before: Retained<NSArray<UIGestureRecognizer>> =
+                // Nil while the view has none.
+                let before: Option<Retained<NSArray<UIGestureRecognizer>>> =
                     unsafe { msg_send_id![self, gestureRecognizers] };
                 unsafe {
                     let delegate: &ProtocolObject<dyn UITextInteractionDelegate> =
@@ -1115,10 +1118,11 @@ impl WinitView {
                 }
                 // A tap the interaction is still deciding on reaches the app at once, so
                 // the app's own taps, such as on a send button, are not held back.
-                let after: Retained<NSArray<UIGestureRecognizer>> =
+                let after: Option<Retained<NSArray<UIGestureRecognizer>>> =
                     unsafe { msg_send_id![self, gestureRecognizers] };
-                for recognizer in after.iter() {
-                    if !before.iter().any(|old| std::ptr::eq(old, recognizer)) {
+                let before: Vec<_> = before.iter().flat_map(|all| all.iter()).collect();
+                for recognizer in after.iter().flat_map(|all| all.iter()) {
+                    if !before.iter().any(|old| std::ptr::eq(*old, recognizer)) {
                         unsafe { recognizer.setDelaysTouchesEnded(false) };
                     }
                 }
@@ -1135,9 +1139,9 @@ impl WinitView {
             },
             (true, Some(_)) if moved => {
                 // The text moved under the selection, as in a scroll: redraw it there.
-                let interactions: Retained<NSArray<AnyObject>> =
+                let interactions: Option<Retained<NSArray<AnyObject>>> =
                     unsafe { msg_send_id![self, interactions] };
-                for interaction in interactions.iter() {
+                for interaction in interactions.iter().flat_map(|all| all.iter()) {
                     let update = sel!(setNeedsSelectionUpdate);
                     if unsafe { msg_send![interaction, respondsToSelector: update] } {
                         let _: () = unsafe { msg_send![interaction, setNeedsSelectionUpdate] };
