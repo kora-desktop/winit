@@ -96,6 +96,13 @@ declare_class!(
             );
         }
 
+        #[method(safeAreaInsetsDidChange)]
+        fn safe_area_insets_did_change(&self) {
+            let _: () = unsafe { msg_send![super(self), safeAreaInsetsDidChange] };
+            // `layoutSubviews` then reports `Resized`, after which `Window::safe_area` is current.
+            self.setNeedsLayout();
+        }
+
         #[method(setContentScaleFactor:)]
         fn set_content_scale_factor(&self, untrusted_scale_factor: CGFloat) {
             let mtm = MainThreadMarker::new().unwrap();
@@ -548,7 +555,21 @@ impl WinitView {
         app_state::handle_nonuser_events(
             mtm,
             text.to_string().chars().flat_map(|c| {
-                let text = smol_str::SmolStr::from_iter([c]);
+                // The keyboard's return key inserts a line feed; apps expect an Enter key.
+                let (text, logical_key, physical_key) = if c == '\n' || c == '\r' {
+                    (
+                        smol_str::SmolStr::new_inline("\r"),
+                        Key::Named(NamedKey::Enter),
+                        PhysicalKey::Code(KeyCode::Enter),
+                    )
+                } else {
+                    let text = smol_str::SmolStr::from_iter([c]);
+                    (
+                        text.clone(),
+                        Key::Character(text),
+                        PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
+                    )
+                };
                 // Emit both press and release events
                 [ElementState::Pressed, ElementState::Released].map(|state| {
                     EventWrapper::StaticEvent(Event::WindowEvent {
@@ -563,10 +584,8 @@ impl WinitView {
                                 state,
                                 location: KeyLocation::Standard,
                                 repeat: false,
-                                logical_key: Key::Character(text.clone()),
-                                physical_key: PhysicalKey::Unidentified(
-                                    NativeKeyCode::Unidentified,
-                                ),
+                                logical_key: logical_key.clone(),
+                                physical_key,
                                 platform_specific: KeyEventExtra {},
                             },
                             is_synthetic: false,
