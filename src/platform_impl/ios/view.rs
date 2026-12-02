@@ -14,7 +14,8 @@ use objc2_ui_kit::{
     UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
     UIKeyboardWillHideNotification, UIKeyboardWillShowNotification, UIPanGestureRecognizer,
     UIPinchGestureRecognizer, UIResponder, UIRotationGestureRecognizer, UITapGestureRecognizer,
-    UITextInput, UITextInputTraits, UITextPosition, UITextRange, UITouch, UITouchPhase,
+    UITextAutocorrectionType, UITextInput, UITextInputTraits, UITextPosition,
+    UITextSpellCheckingType, UITextRange, UITouch, UITouchPhase,
     UITouchType, UITraitEnvironment, UIView,
 };
 
@@ -382,6 +383,16 @@ declare_class!(
     }
 
     unsafe impl UITextInputTraits for WinitView {
+        // Without these UIKit offers corrections in the bar but never applies one on space.
+        #[method(autocorrectionType)]
+        fn autocorrection_type(&self) -> UITextAutocorrectionType {
+            UITextAutocorrectionType::Yes
+        }
+
+        #[method(spellCheckingType)]
+        fn spell_checking_type(&self) -> UITextSpellCheckingType {
+            UITextSpellCheckingType::Yes
+        }
     }
 
     unsafe impl UIKeyInput for WinitView {
