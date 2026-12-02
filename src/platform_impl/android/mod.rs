@@ -28,6 +28,7 @@ use crate::window::{
     WindowButtons, WindowLevel,
 };
 
+mod insets;
 mod keycodes;
 
 pub(crate) use crate::cursor::{
@@ -168,6 +169,13 @@ impl Default for PlatformSpecificEventLoopAttributes {
     }
 }
 
+impl<T: 'static> Drop for EventLoop<T> {
+    fn drop(&mut self) {
+        // A recreated activity runs `android_main` again in the same process.
+        crate::event_loop::EventLoopBuilder::<()>::allow_event_loop_recreation();
+    }
+}
+
 impl<T: 'static> EventLoop<T> {
     pub(crate) fn new(
         attributes: &PlatformSpecificEventLoopAttributes,
@@ -300,14 +308,14 @@ impl<T: 'static> EventLoop<T> {
                     warn!("TODO: forward onStop notification to application");
                 },
                 MainEvent::Destroy => {
-                    // XXX: maybe exit mainloop to drop things before being
-                    // killed by the OS?
-                    warn!("TODO: forward onDestroy notification to application");
+                    // The activity's onDestroy waits for `android_main` to return, so a
+                    // running loop would hang its UI thread into an ANR. A recreated
+                    // activity calls `android_main` again with a new loop.
+                    debug!("App destroyed - exiting the event loop");
+                    self.window_target.p.exit();
                 },
-                MainEvent::InsetsChanged { .. } => {
-                    // XXX: how to forward this state to applications?
-                    warn!("TODO: handle Android InsetsChanged notification");
-                },
+                // The safe area moved; apps read it again on resize, as in later winit.
+                MainEvent::InsetsChanged { .. } => resized = true,
                 unknown => {
                     trace!("Unknown MainEvent {unknown:?} (ignored)");
                 },
@@ -1092,6 +1100,10 @@ impl Window {
 
     pub fn content_rect(&self) -> Rect {
         self.app.content_rect()
+    }
+
+    pub fn safe_area(&self) -> crate::platform::android::Insets {
+        insets::read(&self.app).unwrap_or_default()
     }
 
     pub fn set_theme(&self, _theme: Option<Theme>) {}
