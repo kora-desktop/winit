@@ -135,15 +135,12 @@ mod tests {
 
     #[test]
     fn a_styled_blur_sends_every_value_in_fixed_point() {
-        assert_eq!(
-            style_requests(&GLASS, 3),
-            vec![
-                StyleRequest::Radius(10240),
-                StyleRequest::Saturation(332),
-                StyleRequest::Tint(0),
-                StyleRequest::Border(0),
-            ]
-        );
+        assert_eq!(style_requests(&GLASS, 3), vec![
+            StyleRequest::Radius(10240),
+            StyleRequest::Saturation(332),
+            StyleRequest::Tint(0),
+            StyleRequest::Border(0),
+        ]);
     }
 
     #[test]

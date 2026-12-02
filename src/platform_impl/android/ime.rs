@@ -483,10 +483,11 @@ mod tests {
         // The keyboard takes the word back to compose it again, then corrects it.
         assert_eq!(ime.update("cat", 3, Some((0, 3))), [Backspace]);
         assert_eq!(ime.update("cats", 4, Some((0, 4))), [preedit("s", 1)]);
-        assert_eq!(
-            ime.update("cuts", 4, Some((0, 4))),
-            [hide(), Delete { before: 2, after: 0 }, preedit("uts", 3)]
-        );
+        assert_eq!(ime.update("cuts", 4, Some((0, 4))), [
+            hide(),
+            Delete { before: 2, after: 0 },
+            preedit("uts", 3)
+        ]);
         assert_eq!(ime.update("cuts ", 5, None), [hide(), commit("uts ")]);
     }
 
@@ -559,14 +560,14 @@ mod tests {
     fn the_keyboard_moves_the_cursor_and_selection() {
         let mut ime = ImeText::default();
         ime.surrounding(field("abc def", 7));
-        assert_eq!(
-            ime.update_with_selection("abc def", (2, 2), None),
-            [Select { cursor: 2, anchor: 2 }]
-        );
-        assert_eq!(
-            ime.update_with_selection("abc def", (0, 3), None),
-            [Select { cursor: 3, anchor: 0 }]
-        );
+        assert_eq!(ime.update_with_selection("abc def", (2, 2), None), [Select {
+            cursor: 2,
+            anchor: 2
+        }]);
+        assert_eq!(ime.update_with_selection("abc def", (0, 3), None), [Select {
+            cursor: 3,
+            anchor: 0
+        }]);
         // Typing over a selection replaces it.
         let (mut text, mut cursor, mut shown) = ("abc def".to_owned(), 3, String::new());
         let edits = ime.update_with_selection("x def", (1, 1), None);
