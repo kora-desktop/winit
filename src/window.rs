@@ -1,7 +1,7 @@
 //! The [`Window`] struct and associated types.
 use std::fmt;
 
-use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
+use crate::dpi::{PhysicalInsets, PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error::{ExternalError, NotSupportedError};
 use crate::monitor::{MonitorHandle, VideoModeHandle};
 use crate::platform_impl::{self, PlatformSpecificWindowAttributes};
@@ -831,6 +831,33 @@ impl Window {
         let _span = tracing::debug_span!("winit::Window::inner_size",).entered();
 
         self.window.maybe_wait_on_main(|w| w.inner_size())
+    }
+
+    /// Returns how far system UI, such as a notch, a status bar or a home indicator, reaches into
+    /// the window's client area from each edge.
+    ///
+    /// Draw the background across the whole [`Window::inner_size`] and keep content and touch
+    /// targets inside these insets. A change is reported with [`WindowEvent::Resized`].
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Android:** System bars, display cutouts and the soft keyboard.
+    /// - **Others:** Always zero.
+    ///
+    /// [`WindowEvent::Resized`]: crate::event::WindowEvent::Resized
+    #[inline]
+    pub fn safe_area(&self) -> PhysicalInsets<u32> {
+        let _span = tracing::debug_span!("winit::Window::safe_area",).entered();
+
+        #[cfg(android_platform)]
+        {
+            let insets = self.window.maybe_wait_on_main(|w| w.safe_area());
+            PhysicalInsets::new(insets.top, insets.left, insets.bottom, insets.right)
+        }
+        #[cfg(not(android_platform))]
+        {
+            PhysicalInsets::default()
+        }
     }
 
     /// Request the new size for the window.
