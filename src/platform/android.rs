@@ -98,9 +98,28 @@ pub trait WindowExtAndroid {
     fn content_rect(&self) -> Rect;
 
     fn config(&self) -> ConfigurationRef;
+
+    /// The window's edges that system bars, display cutouts and the soft keyboard cover,
+    /// in physical pixels. A change arrives as [`WindowEvent::Resized`].
+    ///
+    /// [`WindowEvent::Resized`]: crate::event::WindowEvent::Resized
+    fn safe_area(&self) -> Insets;
+}
+
+/// Distances from each edge of a window, in physical pixels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Insets {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
 }
 
 impl WindowExtAndroid for Window {
+    fn safe_area(&self) -> Insets {
+        self.window.safe_area()
+    }
+
     fn content_rect(&self) -> Rect {
         self.window.content_rect()
     }

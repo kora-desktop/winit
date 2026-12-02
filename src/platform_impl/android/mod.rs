@@ -28,6 +28,7 @@ use crate::window::{
     WindowButtons, WindowLevel,
 };
 
+mod insets;
 mod keycodes;
 
 pub(crate) use crate::cursor::{
@@ -300,10 +301,8 @@ impl<T: 'static> EventLoop<T> {
                     // killed by the OS?
                     warn!("TODO: forward onDestroy notification to application");
                 },
-                MainEvent::InsetsChanged { .. } => {
-                    // XXX: how to forward this state to applications?
-                    warn!("TODO: handle Android InsetsChanged notification");
-                },
+                // The safe area moved; apps read it again on resize, as in later winit.
+                MainEvent::InsetsChanged { .. } => resized = true,
                 unknown => {
                     trace!("Unknown MainEvent {unknown:?} (ignored)");
                 },
@@ -1142,6 +1141,10 @@ impl Window {
 
     pub fn content_rect(&self) -> Rect {
         self.app.content_rect()
+    }
+
+    pub fn safe_area(&self) -> crate::platform::android::Insets {
+        insets::read(&self.app).unwrap_or_default()
     }
 
     pub fn set_theme(&self, _theme: Option<Theme>) {}
