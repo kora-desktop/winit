@@ -374,8 +374,14 @@ impl Inner {
         warn!("`Window::set_window_icon` is ignored on iOS")
     }
 
-    pub fn set_ime_cursor_area(&self, _position: Position, _size: Size) {
-        warn!("`Window::set_ime_cursor_area` is ignored on iOS")
+    pub fn set_ime_cursor_area(&self, position: Position, size: Size) {
+        let scale_factor = self.scale_factor();
+        let position = position.to_logical::<f64>(scale_factor);
+        let size = size.to_logical::<f64>(scale_factor);
+        self.view.set_ime_cursor_area(CGRect {
+            origin: CGPoint { x: position.x as _, y: position.y as _ },
+            size: CGSize { width: size.width as _, height: size.height as _ },
+        });
     }
 
     /// Show / hide the keyboard. To show the keyboard, we call `becomeFirstResponder`,
@@ -388,6 +394,7 @@ impl Inner {
                 self.view.becomeFirstResponder();
             }
         } else {
+            self.view.clear_marked_text();
             unsafe {
                 self.view.resignFirstResponder();
             }
