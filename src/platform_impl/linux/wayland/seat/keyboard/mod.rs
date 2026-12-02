@@ -508,10 +508,10 @@ mod tests {
         );
         assert!(!went_to_popup);
         assert!(popups.is_empty());
-        assert!(matches!(windows.window_events.as_slice(), [Event::WindowEvent {
-            event: WindowEvent::Focused(true),
-            ..
-        }]));
+        assert!(matches!(
+            windows.window_events.as_slice(),
+            [Event::WindowEvent { event: WindowEvent::Focused(true), .. }]
+        ));
     }
 
     #[test]
@@ -542,22 +542,28 @@ mod tests {
     #[test]
     fn popup_enter_focuses_then_sends_held_modifiers() {
         let id = PopupId(3);
-        assert_eq!(window_events(&popup_enter_events(id, None)), vec![(
-            id,
-            WindowEvent::Focused(true)
-        )]);
-        assert_eq!(window_events(&popup_enter_events(id, Some(ModifiersState::CONTROL))), vec![
-            (id, WindowEvent::Focused(true)),
-            (id, WindowEvent::ModifiersChanged(ModifiersState::CONTROL.into())),
-        ]);
+        assert_eq!(
+            window_events(&popup_enter_events(id, None)),
+            vec![(id, WindowEvent::Focused(true))]
+        );
+        assert_eq!(
+            window_events(&popup_enter_events(id, Some(ModifiersState::CONTROL))),
+            vec![
+                (id, WindowEvent::Focused(true)),
+                (id, WindowEvent::ModifiersChanged(ModifiersState::CONTROL.into())),
+            ]
+        );
     }
 
     #[test]
     fn popup_leave_clears_modifiers_then_focus() {
         let id = PopupId(3);
-        assert_eq!(window_events(&popup_leave_events(id)), vec![
-            (id, WindowEvent::ModifiersChanged(ModifiersState::empty().into())),
-            (id, WindowEvent::Focused(false)),
-        ]);
+        assert_eq!(
+            window_events(&popup_leave_events(id)),
+            vec![
+                (id, WindowEvent::ModifiersChanged(ModifiersState::empty().into())),
+                (id, WindowEvent::Focused(false)),
+            ]
+        );
     }
 }
