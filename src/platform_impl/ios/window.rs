@@ -196,10 +196,15 @@ impl Inner {
         let scale_factor = self.scale_factor();
         let to_physical =
             |logical: CGFloat| (logical.max(0.0) as f64 * scale_factor).round() as u32;
+        let frame_bottom = frame.origin.y + frame.size.height;
+        let mut bottom = frame_bottom - (safe.origin.y + safe.size.height);
+        if let Some(keyboard) = self.view.keyboard_frame() {
+            bottom = bottom.max(keyboard_overlap(frame, keyboard));
+        }
         PhysicalInsets::new(
             to_physical(safe.origin.y - frame.origin.y),
             to_physical(safe.origin.x - frame.origin.x),
-            to_physical((frame.origin.y + frame.size.height) - (safe.origin.y + safe.size.height)),
+            to_physical(bottom),
             to_physical((frame.origin.x + frame.size.width) - (safe.origin.x + safe.size.width)),
         )
     }
@@ -759,4 +764,17 @@ pub struct PlatformSpecificWindowAttributes {
     pub prefers_status_bar_hidden: bool,
     pub preferred_status_bar_style: StatusBarStyle,
     pub preferred_screen_edges_deferring_system_gestures: ScreenEdge,
+}
+
+/// How far a keyboard docked at the bottom of the screen reaches up into `frame`. A floating or
+/// undocked keyboard covers nothing for good, so it does not count.
+fn keyboard_overlap(frame: CGRect, keyboard: CGRect) -> CGFloat {
+    let frame_bottom = frame.origin.y + frame.size.height;
+    let docked = keyboard.origin.y + keyboard.size.height >= frame_bottom
+        && keyboard.origin.x <= frame.origin.x
+        && keyboard.origin.x + keyboard.size.width >= frame.origin.x + frame.size.width;
+    if !docked {
+        return 0.0;
+    }
+    (frame_bottom - keyboard.origin.y).clamp(0.0, frame.size.height)
 }
