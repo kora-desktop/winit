@@ -899,18 +899,7 @@ impl WindowExtWayland for Window {
     }
 }
 
-/// The text around the caret of the focused field, for
-/// [`WindowExtWayland::set_ime_surrounding_text`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct ImeSurroundingText {
-    /// The field's text, or the part of it around the caret and selection.
-    pub text: String,
-    /// The byte offset of the caret in `text`.
-    pub cursor: usize,
-    /// The byte offset of the selection's other end in `text`, or `cursor` when
-    /// nothing is selected.
-    pub anchor: usize,
-}
+pub use crate::window::ImeSurroundingText;
 
 /// Additional methods on [`WindowAttributes`] that are specific to Wayland.
 pub trait WindowAttributesExtWayland {

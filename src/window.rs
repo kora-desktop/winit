@@ -1402,6 +1402,43 @@ impl Window {
         self.window.maybe_queue_on_main(move |w| w.set_ime_purpose(purpose))
     }
 
+    /// Tells the input method the text around the cursor of the focused field, so it can
+    /// correct words, suggest the next one and capitalize sentences.
+    ///
+    /// Call it again whenever the text, cursor or selection changes, with the text the field
+    /// holds outside of any pre-edit. Edits the input method makes to that text arrive as
+    /// [`Ime::DeleteSurrounding`], [`Ime::Commit`] and [`Ime::Select`]. Pass `None` for a field
+    /// that keeps its text to itself, such as a password field.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **Wayland:** Sent through `zwp_text_input_v3`; text past the protocol's 4000-byte
+    ///   limit is cut to a window around the cursor.
+    /// - **Android:** Becomes the soft keyboard's text.
+    /// - **iOS:** Becomes the document of the view's `UITextInput`.
+    /// - **Others:** Unsupported.
+    ///
+    /// [`Ime::DeleteSurrounding`]: crate::event::Ime::DeleteSurrounding
+    /// [`Ime::Commit`]: crate::event::Ime::Commit
+    /// [`Ime::Select`]: crate::event::Ime::Select
+    #[inline]
+    pub fn set_ime_surrounding_text(&self, surrounding: Option<&ImeSurroundingText>) {
+        let _span = tracing::debug_span!("winit::Window::set_ime_surrounding_text").entered();
+
+        #[cfg(wayland_platform)]
+        {
+            use crate::platform::wayland::WindowExtWayland;
+            WindowExtWayland::set_ime_surrounding_text(self, surrounding);
+        }
+        #[cfg(any(ios_platform, android_platform))]
+        {
+            let surrounding = surrounding.cloned();
+            self.window.maybe_queue_on_main(move |w| w.set_ime_surrounding_text(surrounding));
+        }
+        #[cfg(not(any(wayland_platform, ios_platform, android_platform)))]
+        let _ = surrounding;
+    }
+
     /// Brings the window to the front and sets input focus. Has no effect if the window is
     /// already in focus, minimized, or not visible.
     ///
@@ -1811,6 +1848,19 @@ pub enum CursorGrabMode {
     /// - **X11:** Not implemented. Always returns [`ExternalError::NotSupported`] for now.
     /// - **iOS / Android:** Always returns an [`ExternalError::NotSupported`].
     Locked,
+}
+
+/// The text around the cursor of the focused field, for
+/// [`Window::set_ime_surrounding_text`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct ImeSurroundingText {
+    /// The field's text, or the part of it around the cursor and selection.
+    pub text: String,
+    /// The byte offset of the cursor in `text`.
+    pub cursor: usize,
+    /// The byte offset of the selection's other end in `text`, or `cursor` when
+    /// nothing is selected.
+    pub anchor: usize,
 }
 
 /// Defines the orientation that a window resize will be performed.

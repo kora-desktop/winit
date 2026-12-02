@@ -916,6 +916,33 @@ pub enum Ime {
     /// Right before this event winit will send empty [`Self::Preedit`] event.
     Commit(String),
 
+    /// Notifies when the text around the cursor should be deleted: `before_bytes` bytes
+    /// before it and `after_bytes` bytes after it, in the text last passed to
+    /// [`Window::set_ime_surrounding_text`]. Any pre-edit is not part of that text.
+    ///
+    /// Input methods send it to correct a word they inserted, followed by a [`Self::Commit`]
+    /// of the replacement.
+    ///
+    /// [`Window::set_ime_surrounding_text`]: crate::window::Window::set_ime_surrounding_text
+    DeleteSurrounding {
+        /// Bytes to delete before the cursor.
+        before_bytes: usize,
+        /// Bytes to delete after the cursor.
+        after_bytes: usize,
+    },
+
+    /// Notifies when the input method moved the cursor or changed the selection, as byte
+    /// offsets in the text last passed to [`Window::set_ime_surrounding_text`] after the
+    /// events before this one were applied.
+    ///
+    /// [`Window::set_ime_surrounding_text`]: crate::window::Window::set_ime_surrounding_text
+    Select {
+        /// Where the cursor goes.
+        cursor: usize,
+        /// The other end of the selection; `cursor` when nothing is selected.
+        anchor: usize,
+    },
+
     /// Notifies when the IME was disabled.
     ///
     /// After receiving this event you won't get any more [`Preedit`][Self::Preedit] or

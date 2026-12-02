@@ -406,6 +406,16 @@ impl Inner {
         }
     }
 
+    pub fn set_ime_surrounding_text(&self, surrounding: Option<crate::window::ImeSurroundingText>) {
+        if let Some(surrounding) = surrounding {
+            self.view.set_surrounding_text(crate::platform_impl::ime_text::Field {
+                text: surrounding.text,
+                cursor: surrounding.cursor,
+                anchor: surrounding.anchor,
+            });
+        }
+    }
+
     pub fn set_ime_purpose(&self, _purpose: ImePurpose) {
         warn!("`Window::set_ime_purpose` is ignored on iOS")
     }
