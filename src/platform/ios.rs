@@ -379,6 +379,29 @@ impl MonitorHandleExtIOS for MonitorHandle {
     }
 }
 
+/// Sets the valid orientations of the window behind a raw UIKit handle, for an app whose toolkit
+/// owns the [`Window`] and only shares its handle. It does what
+/// [`WindowExtIOS::set_valid_orientations`] does, including turning the screen to an allowed
+/// orientation at once. True when it did; false when the handle has no view controller, the
+/// controller is not Winit's, or this is not the main thread.
+///
+/// # Safety
+///
+/// The handle must come from a live Winit window.
+#[cfg(feature = "rwh_06")]
+pub unsafe fn set_valid_orientations_for_handle(
+    handle: &rwh_06::UiKitWindowHandle,
+    valid_orientations: ValidOrientations,
+) -> bool {
+    let Some(controller) = handle.ui_view_controller else {
+        return false;
+    };
+    // SAFETY: the caller promises the handle is live.
+    unsafe {
+        crate::platform_impl::set_valid_orientations_at(controller.as_ptr(), valid_orientations)
+    }
+}
+
 /// Valid orientations for a particular [`Window`].
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValidOrientations {

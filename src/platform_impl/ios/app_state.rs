@@ -921,6 +921,10 @@ os_capabilities! {
     #[allow(unused)] // error message unused
     scenes_err_msg: "UIScene",
     scenes: 13-0,
+    /// <https://developer.apple.com/documentation/uikit/uiwindowscene/4097351-requestgeometryupdatewithprefer?language=objc>
+    #[allow(unused)] // error message unused
+    request_geometry_update_err_msg: "-[UIWindowScene requestGeometryUpdateWithPreferences:errorHandler:]",
+    request_geometry_update: 16-0,
 }
 
 fn meets_requirements(
