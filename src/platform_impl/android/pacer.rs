@@ -1,0 +1,119 @@
+//! Decides, at each display vsync, whether a redraw waits for it and whether vsync callbacks
+//! still need to run. Redraws are asked for on any thread; vsyncs arrive on their own thread.
+#![cfg_attr(not(android_platform), allow(dead_code))]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Debug, Default)]
+pub(crate) struct Pacer {
+    /// A redraw waits for the next vsync.
+    requested: AtomicBool,
+    /// Vsync callbacks run, or the vsync thread was woken to start them.
+    running: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Vsync {
+    /// Redraw now, and keep receiving vsyncs.
+    Draw,
+    /// Nothing to draw: stop receiving vsyncs until the next request.
+    Rest,
+}
+
+impl Pacer {
+    pub(crate) const fn new() -> Self {
+        Self { requested: AtomicBool::new(false), running: AtomicBool::new(false) }
+    }
+
+    /// Asks for a redraw on the next vsync. Returns `true` when vsync callbacks rest and the
+    /// caller must wake the vsync thread to start them.
+    pub(crate) fn request(&self) -> bool {
+        self.requested.store(true, Ordering::Release);
+        !self.running.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
+    /// Called at each vsync, on the vsync thread only.
+    pub(crate) fn on_vsync(&self) -> Vsync {
+        if self.requested.swap(false, Ordering::AcqRel) {
+            return Vsync::Draw;
+        }
+        self.running.store(false, Ordering::Release);
+        // A request between the swap and the store found `running` still set and woke nobody:
+        // take the callbacks back and draw it on this vsync.
+        if self.requested.load(Ordering::Acquire) && !self.running.swap(true, Ordering::AcqRel) {
+            self.requested.store(false, Ordering::Release);
+            return Vsync::Draw;
+        }
+        Vsync::Rest
+    }
+
+    /// A request nobody will serve: it waits, but no vsync callback will come for it.
+    #[cfg(test)]
+    fn stranded(&self) -> bool {
+        self.requested.load(Ordering::Acquire) && !self.running.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn first_request_starts_vsyncs_and_later_ones_do_not() {
+        let pacer = Pacer::new();
+        assert!(!pacer.running());
+        assert!(pacer.request());
+        assert!(!pacer.request());
+        assert!(pacer.running());
+    }
+
+    #[test]
+    fn draws_once_per_vsync_then_rests() {
+        let pacer = Pacer::new();
+        pacer.request();
+        pacer.request();
+        assert_eq!(pacer.on_vsync(), Vsync::Draw);
+        assert!(pacer.running());
+        assert_eq!(pacer.on_vsync(), Vsync::Rest);
+        assert!(!pacer.running());
+        assert!(pacer.request(), "a request after resting starts vsyncs again");
+        assert_eq!(pacer.on_vsync(), Vsync::Draw);
+    }
+
+    #[test]
+    fn continuous_requests_draw_every_vsync_without_waking() {
+        let pacer = Pacer::new();
+        assert!(pacer.request());
+        for _ in 0..100 {
+            assert_eq!(pacer.on_vsync(), Vsync::Draw);
+            assert!(!pacer.request(), "running vsyncs need no wake-up");
+        }
+    }
+
+    #[test]
+    fn a_request_racing_the_rest_is_never_stranded() {
+        for _ in 0..20_000 {
+            let pacer = Arc::new(Pacer::new());
+            pacer.request();
+            assert_eq!(pacer.on_vsync(), Vsync::Draw);
+
+            let requester = {
+                let pacer = pacer.clone();
+                std::thread::spawn(move || pacer.request())
+            };
+            let vsync = pacer.on_vsync();
+            let woke = requester.join().unwrap();
+
+            assert!(!pacer.stranded(), "request lost: vsync {vsync:?}, woke {woke}");
+            if vsync == Vsync::Rest && pacer.requested.load(Ordering::Acquire) {
+                // The request came after the rest, so it restarts the callbacks itself.
+                assert!(woke, "a request after the rest must wake the vsync thread");
+            }
+        }
+    }
+}
