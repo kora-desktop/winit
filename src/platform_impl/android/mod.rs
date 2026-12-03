@@ -30,6 +30,9 @@ use crate::window::{
 
 mod insets;
 mod keycodes;
+mod vsync;
+
+use vsync::VsyncHandle;
 
 pub(crate) use crate::cursor::{
     NoCustomCursor as PlatformCustomCursor, NoCustomCursor as PlatformCustomCursorSource,
@@ -122,14 +125,20 @@ impl SharedFlag {
 pub struct RedrawRequester {
     flag: SharedFlagSetter,
     waker: AndroidAppWaker,
+    vsync: Option<VsyncHandle>,
 }
 
 impl RedrawRequester {
-    fn new(flag: &SharedFlag, waker: AndroidAppWaker) -> Self {
-        RedrawRequester { flag: flag.setter(), waker }
+    fn new(flag: &SharedFlag, waker: AndroidAppWaker, vsync: Option<VsyncHandle>) -> Self {
+        RedrawRequester { flag: flag.setter(), waker, vsync }
     }
 
     pub fn request_redraw(&self) {
+        if let Some(vsync) = &self.vsync {
+            // The vsync thread sets the flag and wakes the main loop at the next vsync.
+            vsync.request();
+            return;
+        }
         if self.flag.set() {
             // Only explicitly try to wake up the main loop when the flag
             // value changes
@@ -150,6 +159,7 @@ pub struct EventLoop<T: 'static> {
     loop_running: bool,                        // Dispatched `NewEvents<Init>`
     running: bool,
     pending_redraw: bool,
+    vsync: Option<VsyncHandle>,
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
@@ -169,6 +179,9 @@ impl Default for PlatformSpecificEventLoopAttributes {
 
 impl<T: 'static> Drop for EventLoop<T> {
     fn drop(&mut self) {
+        if let Some(vsync) = &self.vsync {
+            vsync.stop();
+        }
         // A recreated activity runs `android_main` again in the same process.
         crate::event_loop::EventLoopBuilder::<()>::allow_event_loop_recreation();
     }
@@ -185,6 +198,7 @@ impl<T: 'static> EventLoop<T> {
              Android",
         );
         let redraw_flag = SharedFlag::new();
+        let vsync = VsyncHandle::start(redraw_flag.setter(), android_app.create_waker());
 
         Ok(Self {
             android_app: android_app.clone(),
@@ -196,6 +210,7 @@ impl<T: 'static> EventLoop<T> {
                     redraw_requester: RedrawRequester::new(
                         &redraw_flag,
                         android_app.create_waker(),
+                        vsync.clone(),
                     ),
                 },
                 _marker: PhantomData,
@@ -206,6 +221,7 @@ impl<T: 'static> EventLoop<T> {
             loop_running: false,
             running: false,
             pending_redraw: false,
+            vsync,
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
@@ -365,6 +381,9 @@ impl<T: 'static> EventLoop<T> {
             pending_redraw |= self.redraw_flag.get_and_reset();
             if pending_redraw {
                 pending_redraw = false;
+                if let Some(vsync) = &self.vsync {
+                    vsync.redraw_began();
+                }
                 let event = event::Event::WindowEvent {
                     window_id: window::WindowId(WindowId),
                     event: event::WindowEvent::RedrawRequested,

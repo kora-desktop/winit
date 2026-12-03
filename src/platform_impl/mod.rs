@@ -7,6 +7,10 @@ mod android;
 #[cfg(any(android_platform, ios_platform, test))]
 #[path = "android/ime.rs"]
 mod ime_text;
+// When a redraw waits for the next vsync; its tests run on any host.
+#[cfg(any(android_platform, test))]
+#[path = "android/pacer.rs"]
+mod android_pacer;
 #[cfg(ios_platform)]
 mod ios;
 // Where the app draws its text, for UIKit's selection; its tests run on any host.
