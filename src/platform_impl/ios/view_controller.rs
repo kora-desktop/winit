@@ -1,12 +1,15 @@
 use std::cell::Cell;
 
-use objc2::rc::Retained;
-use objc2::{declare_class, msg_send_id, mutability, ClassType, DeclaredClass};
-use objc2_foundation::{MainThreadMarker, NSObject};
+use block2::RcBlock;
+use objc2::rc::{Allocated, Retained};
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2::{declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
+use objc2_foundation::{MainThreadMarker, NSObject, NSString};
 use objc2_ui_kit::{
     UIDevice, UIInterfaceOrientationMask, UIRectEdge, UIResponder, UIStatusBarStyle,
     UIUserInterfaceIdiom, UIView, UIViewController,
 };
+use tracing::warn;
 
 use super::app_state::{self};
 use crate::platform::ios::{ScreenEdge, StatusBarStyle, ValidOrientations};
@@ -129,8 +132,66 @@ impl WinitViewController {
             },
         };
         self.ivars().supported_orientations.set(mask);
-        #[allow(deprecated)]
-        UIViewController::attemptRotationToDeviceOrientation(mtm);
+        self.apply_supported_orientations(mtm, mask);
+    }
+
+    /// Makes UIKit read the supported orientations again and turn the screen to one of them now.
+    ///
+    /// `attemptRotationToDeviceOrientation` only turns to the way the phone is held, so a phone
+    /// held upright would stay in portrait after the app asked for landscape. From iOS 16 the
+    /// window scene can be asked to turn.
+    fn apply_supported_orientations(
+        &self,
+        mtm: MainThreadMarker,
+        mask: UIInterfaceOrientationMask,
+    ) {
+        if !app_state::os_capabilities().request_geometry_update {
+            #[allow(deprecated)]
+            UIViewController::attemptRotationToDeviceOrientation(mtm);
+            return;
+        }
+        // SAFETY: the selector takes no arguments and answers nothing; it exists from iOS 16.
+        unsafe {
+            let _: () = msg_send![self, setNeedsUpdateOfSupportedInterfaceOrientations];
+        }
+        // Before the window is on a scene (the first call, while the window is built) UIKit
+        // reads the orientations when the scene shows it.
+        // SAFETY: `windowScene` is a plain getter on a live window.
+        let Some(scene) = self
+            .view()
+            .and_then(|view| view.window())
+            .and_then(|window| unsafe { window.windowScene() })
+        else {
+            return;
+        };
+        let Some(class) = AnyClass::get("UIWindowSceneGeometryPreferencesIOS") else {
+            return;
+        };
+        let handler = RcBlock::new(|error: *mut AnyObject| {
+            if error.is_null() {
+                return;
+            }
+            // SAFETY: UIKit passes a live NSError, and `localizedDescription` answers an NSString.
+            let description: Option<Retained<NSString>> =
+                unsafe { msg_send_id![&*error, localizedDescription] };
+            warn!("UIKit refused the orientation change: {description:?}");
+        });
+        // SAFETY: `initWithInterfaceOrientations:` takes the mask and answers the preferences;
+        // `requestGeometryUpdateWithPreferences:errorHandler:` takes them and a block that
+        // gets an NSError. Both exist from iOS 16.
+        unsafe {
+            let allocated: Allocated<AnyObject> = msg_send_id![class, alloc];
+            let preferences: Option<Retained<AnyObject>> =
+                msg_send_id![allocated, initWithInterfaceOrientations: mask];
+            let Some(preferences) = preferences else {
+                return;
+            };
+            let _: () = msg_send![
+                &*scene,
+                requestGeometryUpdateWithPreferences: &*preferences,
+                errorHandler: &*handler
+            ];
+        }
     }
 
     pub(crate) fn new(
@@ -173,4 +234,30 @@ impl WinitViewController {
 
         this
     }
+}
+
+/// Sets the valid orientations of the winit view controller at `ptr`. False when the pointer is
+/// not one, or the call is not on the main thread.
+///
+/// # Safety
+///
+/// `ptr` must point to a live Objective-C object.
+pub(crate) unsafe fn set_valid_orientations_at(
+    ptr: *mut std::ffi::c_void,
+    valid_orientations: ValidOrientations,
+) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    // SAFETY: the caller promises a live object.
+    let object: &AnyObject = unsafe { &*ptr.cast() };
+    // SAFETY: `isKindOfClass:` takes a class and answers a BOOL.
+    let ours: bool = unsafe { msg_send![object, isKindOfClass: WinitViewController::class()] };
+    if !ours {
+        return false;
+    }
+    // SAFETY: the check above found the object's class.
+    let controller: &WinitViewController = unsafe { &*ptr.cast() };
+    controller.set_supported_interface_orientations(mtm, valid_orientations);
+    true
 }
