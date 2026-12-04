@@ -159,6 +159,8 @@ pub struct EventLoop<T: 'static> {
     loop_running: bool,                        // Dispatched `NewEvents<Init>`
     running: bool,
     pending_redraw: bool,
+    // A resize the app has not heard yet: it came while the app was paused or had no window.
+    pending_resize: bool,
     vsync: Option<VsyncHandle>,
     cause: StartCause,
     ignore_volume_keys: bool,
@@ -221,6 +223,7 @@ impl<T: 'static> EventLoop<T> {
             loop_running: false,
             running: false,
             pending_redraw: false,
+            pending_resize: false,
             vsync,
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
@@ -236,7 +239,7 @@ impl<T: 'static> EventLoop<T> {
 
         let cause = self.cause;
         let mut pending_redraw = self.pending_redraw;
-        let mut resized = false;
+        let mut resized = self.pending_resize;
 
         callback(event::Event::NewEvents(cause), self.window_target());
 
@@ -246,6 +249,9 @@ impl<T: 'static> EventLoop<T> {
             match event {
                 MainEvent::InitWindow { .. } => {
                     callback(event::Event::Resumed, self.window_target());
+                    // The new window can have another size than the last one: the phone turned
+                    // while the app was away. GameActivity reports no resize for a new window.
+                    resized = true;
                 },
                 MainEvent::TerminateWindow { .. } => {
                     callback(event::Event::Suspended, self.window_target());
@@ -363,14 +369,13 @@ impl<T: 'static> EventLoop<T> {
         }
 
         if self.running {
-            if resized {
-                let size = if let Some(native_window) = self.android_app.native_window().as_ref() {
-                    let width = native_window.width() as _;
-                    let height = native_window.height() as _;
-                    PhysicalSize::new(width, height)
-                } else {
-                    PhysicalSize::new(0, 0)
-                };
+            // Without a window there is no size to report; the next window reports its own.
+            let window_size = resized
+                .then(|| self.android_app.native_window())
+                .flatten()
+                .map(|window| PhysicalSize::new(window.width() as _, window.height() as _));
+            if let Some(size) = window_size {
+                resized = false;
                 let event = event::Event::WindowEvent {
                     window_id: window::WindowId(WindowId),
                     event: event::WindowEvent::Resized(size),
@@ -396,6 +401,7 @@ impl<T: 'static> EventLoop<T> {
         callback(event::Event::AboutToWait, self.window_target());
 
         self.pending_redraw = pending_redraw;
+        self.pending_resize = resized;
     }
 
     fn handle_input_event<F>(
@@ -598,6 +604,7 @@ impl<T: 'static> EventLoop<T> {
             // ensure consistent behaviour in case the loop runs and exits more
             // than once
             self.pending_redraw = false;
+            self.pending_resize = false;
             self.cause = StartCause::Init;
 
             // run the initial loop iteration
