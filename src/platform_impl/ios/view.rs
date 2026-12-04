@@ -591,7 +591,8 @@ declare_class!(
         #[method(unmarkText)]
         fn unmark_text(&self) {
             trace_input!("unmarkText");
-            let text = std::mem::take(&mut self.ivars().marked_text.borrow_mut().text);
+            // `commit` clears the marked text itself, and only then tells the app to drop its preedit.
+            let text = self.ivars().marked_text.borrow().text.clone();
             if !text.is_empty() {
                 self.commit(text);
             }
