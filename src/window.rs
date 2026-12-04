@@ -1070,7 +1070,8 @@ impl Window {
     /// ## Platform-specific
     ///
     /// - **Android / Wayland / Web:** Unsupported.
-    /// - **iOS:** Can only be called on the main thread.
+    /// - **iOS:** Can only be called on the main thread. Showing the window also makes it the key
+    ///   window.
     #[inline]
     pub fn set_visible(&self, visible: bool) {
         let _span = tracing::debug_span!("winit::Window::set_visible", visible).entered();

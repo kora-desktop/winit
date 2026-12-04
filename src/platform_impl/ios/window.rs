@@ -137,7 +137,12 @@ impl Inner {
     }
 
     pub fn set_visible(&self, visible: bool) {
-        self.window.setHidden(!visible)
+        if visible {
+            let mtm = MainThreadMarker::new().unwrap();
+            app_state::set_key_window(mtm, &self.window);
+        } else {
+            self.window.setHidden(true)
+        }
     }
 
     pub fn is_visible(&self) -> Option<bool> {
@@ -539,7 +544,7 @@ impl Window {
             warn!("`WindowAttributes::max_inner_size` is ignored on iOS");
         }
 
-        // TODO: transparency, visible
+        // TODO: transparency
 
         #[allow(deprecated)]
         let main_screen = UIScreen::mainScreen(mtm);
@@ -563,7 +568,11 @@ impl Window {
         let view_controller = WinitViewController::new(mtm, &window_attributes, &view);
         let window = WinitUIWindow::new(mtm, &window_attributes, frame, &view_controller);
 
-        app_state::set_key_window(mtm, &window);
+        // A window created hidden stays hidden until `set_visible(true)`, so its first commit
+        // can carry a drawn frame instead of an empty layer.
+        if window_attributes.visible {
+            app_state::set_key_window(mtm, &window);
+        }
 
         // Like the Windows and macOS backends, we send a `ScaleFactorChanged` and `Resized`
         // event on window creation if the DPI factor != 1.0
