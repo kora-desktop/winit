@@ -448,6 +448,20 @@ pub(crate) fn request_vsync_redraw(mtm: MainThreadMarker, window: Retained<Winit
     if this.has_terminated() {
         return;
     }
+    // A hidden window has no vsync to wait for: it draws before the run loop sleeps, so a
+    // window shown after its first frame shows without waiting a display refresh.
+    if window.isHidden() {
+        match this.state_mut() {
+            &mut AppStateImpl::NotLaunched { ref mut queued_gpu_redraws, .. }
+            | &mut AppStateImpl::Launching { ref mut queued_gpu_redraws, .. }
+            | &mut AppStateImpl::ProcessingEvents { ref mut queued_gpu_redraws, .. }
+            | &mut AppStateImpl::InUserCallback { ref mut queued_gpu_redraws, .. } => {
+                let _ = queued_gpu_redraws.insert(window);
+                return;
+            },
+            _ => {},
+        }
+    }
     let _ = this.vsync_redraws.insert(window);
     this.display_link.get_or_insert_with(|| DisplayLink::new(mtm)).set_paused(false);
 }
