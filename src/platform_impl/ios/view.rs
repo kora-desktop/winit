@@ -810,13 +810,17 @@ declare_class!(
     // After NSObjectProtocol, which it inherits: adding a protocol the class already
     // conforms to fails.
     unsafe impl UITextInteractionDelegate for WinitView {
-        // Touches select text only in the field, and a little around it for the handles.
+        // Touches select text only in the field, and a little around it for the handles while
+        // something is selected. With nothing selected there are no handles, and the margin would
+        // take the taps of a button drawn just under a one-line field, such as Send.
         #[method(interactionShouldBegin:atPoint:)]
         fn interaction_should_begin(&self, _interaction: &UITextInteraction, point: CGPoint) -> bool {
+            let (start, end) = self.document().selection16();
+            let reach = if start == end { 0.0 } else { HANDLE_REACH };
             let layout = self.ivars().text_layout.borrow();
             let begin = layout
                 .as_ref()
-                .is_some_and(|layout| layout.area.grow(HANDLE_REACH).contains(point.x as _, point.y as _));
+                .is_some_and(|layout| layout.area.grow(reach).contains(point.x as _, point.y as _));
             trace_input!("interactionShouldBegin at {:?}: {begin}", (point.x, point.y));
             begin
         }
