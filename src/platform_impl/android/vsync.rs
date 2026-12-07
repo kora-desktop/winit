@@ -39,8 +39,9 @@ type SetFrameRate = unsafe extern "C" fn(*mut c_void, f32, i8) -> i32;
 
 /// `ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT`
 const COMPATIBILITY_DEFAULT: i8 = 0;
-/// How often a window at the fast rate that draws nothing looks whether to drop it.
-const LOOK_AGAIN: Duration = Duration::from_millis(500);
+/// How often a window at the fast rate that draws nothing looks whether to drop it. A display may
+/// slow down by itself after 250 ms without a frame.
+const LOOK_AGAIN: Duration = Duration::from_millis(150);
 
 /// Whether the window may ask for the display's fastest refresh rate.
 pub(crate) static FAST_WHILE_TOUCHED: AtomicBool = AtomicBool::new(true);
@@ -209,6 +210,8 @@ struct Context {
     last: Cell<i64>,
     period: Cell<i64>,
     follow: Cell<Follow>,
+    /// When the surface last asked for a rate.
+    asked: Cell<i64>,
     /// The rate the window prefers.
     preferred: Cell<f32>,
 }
@@ -229,6 +232,7 @@ fn run(functions: Functions, shared: Arc<Shared>, sender: mpsc::SyncSender<Optio
         last: Cell::new(0),
         period: Cell::new(0),
         follow: Cell::new(Follow::default()),
+        asked: Cell::new(0),
         preferred: Cell::new(0.0),
     });
     let data = &*context as *const Context as *mut c_void;
@@ -288,12 +292,21 @@ impl Context {
         follow.asked(rate, changed, now);
         self.follow.set(follow);
 
-        if let Some(window) = window.filter(|_| changed) {
+        // Some displays that need the window's preference come back badly from slowing down while it
+        // is set. Asking again counts as activity, which keeps them from it.
+        let again = follow.is_deaf()
+            && rate > 0.0
+            && now - self.asked.get() > LOOK_AGAIN.as_nanos() as i64 / 2;
+
+        if let Some(window) = window.filter(|_| changed || again) {
+            self.asked.set(now);
             // Only a switch the eye cannot see: the default for this call.
             let status = unsafe {
                 set_frame_rate(window.ptr().as_ptr().cast(), rate, COMPATIBILITY_DEFAULT)
             };
-            debug!("asked for {rate:.1} Hz (status {status})");
+            if changed {
+                debug!("asked for {rate:.1} Hz (status {status})");
+            }
         }
 
         let preferred = if follow.is_deaf() { rate } else { 0.0 };
