@@ -93,6 +93,18 @@ impl Event<HandlePendingUserEvents> {
     fn is_redraw(&self) -> bool {
         matches!(self, Event::WindowEvent { event: WindowEvent::RedrawRequested, .. })
     }
+
+    /// Notes an event delivered in the other half of a run loop iteration. `AboutToWait` always
+    /// follows the redraws, so it is in order; this runs on every wake, hence debug and no `{:#?}`.
+    fn note_out_of_order(&self, processing_redraws: bool) {
+        if !processing_redraws && self.is_redraw() {
+            tracing::debug!("processing `RedrawRequested` during the main event loop");
+        } else if processing_redraws && !self.is_redraw() && !matches!(self, Event::AboutToWait) {
+            tracing::debug!(
+                "processing non-`RedrawRequested` event after the main event loop: {self:?}"
+            );
+        }
+    }
 }
 
 // this is the state machine for the app lifecycle
@@ -571,14 +583,7 @@ pub(crate) fn handle_nonuser_events<I: IntoIterator<Item = EventWrapper>>(
     for wrapper in events {
         match wrapper {
             EventWrapper::StaticEvent(event) => {
-                if !processing_redraws && event.is_redraw() {
-                    tracing::info!("processing `RedrawRequested` during the main event loop");
-                } else if processing_redraws && !event.is_redraw() {
-                    tracing::warn!(
-                        "processing non `RedrawRequested` event after the main event loop: {:#?}",
-                        event
-                    );
-                }
+                event.note_out_of_order(processing_redraws);
                 handler.handle_event(event)
             },
             EventWrapper::ScaleFactorChanged(event) => handle_hidpi_proxy(&mut handler, event),
@@ -616,15 +621,7 @@ pub(crate) fn handle_nonuser_events<I: IntoIterator<Item = EventWrapper>>(
         for wrapper in queued_events {
             match wrapper {
                 EventWrapper::StaticEvent(event) => {
-                    if !processing_redraws && event.is_redraw() {
-                        tracing::info!("processing `RedrawRequested` during the main event loop");
-                    } else if processing_redraws && !event.is_redraw() {
-                        tracing::warn!(
-                            "processing non-`RedrawRequested` event after the main event loop: \
-                             {:#?}",
-                            event
-                        );
-                    }
+                    event.note_out_of_order(processing_redraws);
                     handler.handle_event(event)
                 },
                 EventWrapper::ScaleFactorChanged(event) => handle_hidpi_proxy(&mut handler, event),
