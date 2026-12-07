@@ -65,3 +65,4 @@ changelog entry.
   when the touchscreen goes away.
 - On Wayland, a drag started without an icon no longer shows a solid white square: it
   has no icon, as `wl_data_device.start_drag` allows.
+- On iOS, update the safe area when the screen turns, in an app that adopts the UIScene lifecycle.
