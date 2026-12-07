@@ -292,8 +292,8 @@ impl Context {
         follow.asked(rate, changed, now);
         self.follow.set(follow);
 
-        // Some displays that need the window's preference come back badly from slowing down while it
-        // is set. Asking again counts as activity, which keeps them from it.
+        // Some displays that need the window's preference come back badly from slowing down while
+        // it is set. Asking again counts as activity, which keeps them from it.
         let again = follow.is_deaf()
             && rate > 0.0
             && now - self.asked.get() > LOOK_AGAIN.as_nanos() as i64 / 2;
