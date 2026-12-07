@@ -9,9 +9,6 @@ const MS: i64 = 1_000_000;
 const HOLD: i64 = 5000 * MS;
 /// How long the display may take to change its rate.
 const SETTLE: i64 = 200 * MS;
-/// How long a display that does not follow the surface is left alone after the window drops the
-/// rate. Asked for it again while it slows down, it can freeze.
-const LEAVE: i64 = 1000 * MS;
 /// Vsyncs further apart than this have a pause between them.
 const PAUSE: i64 = 50 * MS;
 /// How many vsyncs in a row show the display's rate. More than it takes to wake up at its slow
@@ -49,22 +46,13 @@ pub(crate) struct Follow {
     /// Runs until it shows.
     watch: Option<Watch>,
     deaf: bool,
-    left_until: i64,
 }
 
 impl Follow {
-    /// Whether the surface may ask for a rate.
-    pub(crate) fn may_ask(&self, now: i64) -> bool {
-        now >= self.left_until
-    }
-
     /// The surface asks for `rate` now, 0 for none, and did before unless it `changed`.
     pub(crate) fn asked(&mut self, rate: f32, changed: bool, now: i64) {
         if rate <= 0.0 {
             self.watch = None;
-            if changed && self.deaf {
-                self.left_until = now + LEAVE;
-            }
         } else if changed && !self.deaf {
             self.watch = Some(Watch::new(rate, now));
         }
@@ -176,20 +164,5 @@ mod tests {
         follow.asked(90.0, true, 0);
         slow(&mut follow);
         assert!(follow.is_deaf());
-    }
-
-    #[test]
-    fn a_display_that_does_not_follow_is_left_alone_after_the_rate_drops() {
-        let mut follow = Follow::default();
-        follow.asked(90.0, true, 0);
-        follow.asked(0.0, true, 100 * MS);
-        assert!(follow.may_ask(100 * MS), "it may still follow");
-
-        follow.deaf = true;
-        follow.asked(90.0, true, 200 * MS);
-        follow.asked(0.0, true, 5000 * MS);
-        follow.asked(0.0, false, 5900 * MS);
-        assert!(!follow.may_ask(5900 * MS));
-        assert!(follow.may_ask(6000 * MS));
     }
 }
