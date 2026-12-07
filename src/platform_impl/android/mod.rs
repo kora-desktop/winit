@@ -30,9 +30,11 @@ use crate::window::{
 
 mod insets;
 mod keycodes;
+mod refresh_rate;
 mod vsync;
 
 use vsync::VsyncHandle;
+pub(crate) use vsync::FAST_WHILE_TOUCHED;
 
 pub(crate) use crate::cursor::{
     NoCustomCursor as PlatformCustomCursor, NoCustomCursor as PlatformCustomCursorSource,
@@ -200,7 +202,7 @@ impl<T: 'static> EventLoop<T> {
              Android",
         );
         let redraw_flag = SharedFlag::new();
-        let vsync = VsyncHandle::start(redraw_flag.setter(), android_app.create_waker());
+        let vsync = VsyncHandle::start(redraw_flag.setter(), android_app);
 
         Ok(Self {
             android_app: android_app.clone(),
@@ -248,12 +250,18 @@ impl<T: 'static> EventLoop<T> {
 
             match event {
                 MainEvent::InitWindow { .. } => {
+                    if let Some(vsync) = &self.vsync {
+                        vsync.set_surface(self.android_app.native_window());
+                    }
                     callback(event::Event::Resumed, self.window_target());
                     // The new window can have another size than the last one: the phone turned
                     // while the app was away. GameActivity reports no resize for a new window.
                     resized = true;
                 },
                 MainEvent::TerminateWindow { .. } => {
+                    if let Some(vsync) = &self.vsync {
+                        vsync.set_surface(None);
+                    }
                     callback(event::Event::Suspended, self.window_target());
                 },
                 MainEvent::WindowResized { .. } => resized = true,
@@ -282,6 +290,9 @@ impl<T: 'static> EventLoop<T> {
                     );
                 },
                 MainEvent::ConfigChanged { .. } => {
+                    if let Some(vsync) = &self.vsync {
+                        vsync.display_changed();
+                    }
                     let monitor = MonitorHandle::new(self.android_app.clone());
                     let old_scale_factor = monitor.scale_factor();
                     let scale_factor = monitor.scale_factor();
@@ -418,6 +429,14 @@ impl<T: 'static> EventLoop<T> {
             InputEvent::MotionEvent(motion_event) => {
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
+
+                if let Some(vsync) = &self.vsync {
+                    match motion_event.action() {
+                        MotionAction::Down => vsync.touch(true),
+                        MotionAction::Up | MotionAction::Cancel => vsync.touch(false),
+                        _ => {},
+                    }
+                }
 
                 let phase = match motion_event.action() {
                     MotionAction::Down | MotionAction::PointerDown => {
