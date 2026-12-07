@@ -6,6 +6,8 @@ const MS: i64 = 1_000_000;
 
 /// Redraws further apart than this are not one movement: a caret blinks, a text grows.
 const GAP: i64 = 40 * MS;
+/// Redraws further apart than this have a rest between them, which a late frame is not.
+const REST: i64 = 200 * MS;
 /// How long redraws follow each other before they count as movement.
 const RUN: i64 = 100 * MS;
 /// How long the fast rate stays after the last movement, so it does not come and go between
@@ -41,7 +43,7 @@ impl Motion {
 
     /// The window redraws.
     pub(crate) fn redraw(&mut self, now: i64) {
-        if !self.run.is_some_and(|(_, last)| now - last <= HOLD) {
+        if !self.run.is_some_and(|(_, last)| now - last <= REST) {
             self.since = self.since.max(now);
         }
         let first = match self.run {
@@ -129,6 +131,14 @@ mod tests {
         redraws(&mut motion, 1000, 9000, 16);
         redraws(&mut motion, 9600, 9800, 16);
         assert!(motion.fast(9800 * MS));
+    }
+
+    #[test]
+    fn an_animation_after_a_blinking_caret_asks() {
+        let mut motion = Motion::new();
+        redraws(&mut motion, 1000, 11_000, 500);
+        redraws(&mut motion, 11_500, 11_700, 16);
+        assert!(motion.fast(11_700 * MS));
     }
 
     #[test]
