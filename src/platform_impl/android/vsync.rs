@@ -268,7 +268,7 @@ impl Context {
         }
     }
 
-    /// Asks for the display's fastest rate, or stops asking. Returns whether it asks now.
+    /// Asks for the display's fastest rate, or stops asking. Returns whether to look again soon.
     fn ask_for_rate(&self) -> bool {
         let Some(set_frame_rate) = self.functions.set_frame_rate else { return false };
         let now = monotonic_nanos();
@@ -277,7 +277,10 @@ impl Context {
 
         let mut surface = self.shared.surface.lock().unwrap();
         let window = surface.window.clone();
-        let rate = if fast && window.is_some() {
+        let fast = fast && window.is_some();
+        let is_new = std::mem::take(&mut surface.is_new);
+        let mut follow = if is_new { Follow::default() } else { self.follow.get() };
+        let rate = if fast && follow.may_ask(now) {
             *surface
                 .fastest
                 .get_or_insert_with(|| refresh_rate::fastest(&self.shared.app).unwrap_or(0.0))
@@ -285,10 +288,8 @@ impl Context {
             0.0
         };
         let changed = rate != std::mem::replace(&mut surface.rate, rate);
-        let is_new = std::mem::take(&mut surface.is_new);
         drop(surface);
 
-        let mut follow = if is_new { Follow::default() } else { self.follow.get() };
         follow.asked(rate, changed, now);
         self.follow.set(follow);
 
@@ -313,7 +314,7 @@ impl Context {
         if preferred != self.preferred.replace(preferred) {
             refresh_rate::prefer(&self.shared.app, preferred);
         }
-        rate > 0.0
+        fast
     }
 
     fn vsync(&self, at: i64) {
