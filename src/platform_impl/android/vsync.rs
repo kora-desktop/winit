@@ -21,7 +21,7 @@ use ndk::looper::{ForeignLooper, ThreadLooper};
 use ndk::native_window::NativeWindow;
 
 use super::{refresh_rate, SharedFlagSetter};
-use crate::platform_impl::android_fast::{Touched, Watch};
+use crate::platform_impl::android_fast::{Follow, Touched};
 use crate::platform_impl::android_pacer::{Pacer, Vsync};
 
 macro_rules! debug {
@@ -105,6 +105,7 @@ struct Shared {
 #[derive(Default)]
 struct Surface {
     window: Option<NativeWindow>,
+    is_new: bool,
     /// 0 for none.
     rate: f32,
     /// The display's fastest rate, read when first needed.
@@ -181,7 +182,8 @@ impl VsyncHandle {
     /// The app has a new surface, or none. A new one asks for no rate yet.
     pub(crate) fn set_surface(&self, window: Option<NativeWindow>) {
         *self.shared.touched.lock().unwrap() = Touched::new();
-        *self.shared.surface.lock().unwrap() = Surface { window, ..Surface::default() };
+        *self.shared.surface.lock().unwrap() =
+            Surface { window, is_new: true, ..Surface::default() };
         self.looper.wake();
     }
 
@@ -206,10 +208,7 @@ struct Context {
     run: Cell<Option<(i64, u32, u32)>>,
     last: Cell<i64>,
     period: Cell<i64>,
-    /// Runs after the surface asked for a rate, until it shows whether the display follows.
-    watch: Cell<Option<Watch>>,
-    /// The display does not follow the surface's rate.
-    deaf: Cell<bool>,
+    follow: Cell<Follow>,
     /// The rate the window prefers.
     preferred: Cell<f32>,
 }
@@ -229,8 +228,7 @@ fn run(functions: Functions, shared: Arc<Shared>, sender: mpsc::SyncSender<Optio
         run: Cell::new(None),
         last: Cell::new(0),
         period: Cell::new(0),
-        watch: Cell::new(None),
-        deaf: Cell::new(false),
+        follow: Cell::new(Follow::default()),
         preferred: Cell::new(0.0),
     });
     let data = &*context as *const Context as *mut c_void;
@@ -283,7 +281,12 @@ impl Context {
             0.0
         };
         let changed = rate != std::mem::replace(&mut surface.rate, rate);
+        let is_new = std::mem::take(&mut surface.is_new);
         drop(surface);
+
+        let mut follow = if is_new { Follow::default() } else { self.follow.get() };
+        follow.asked(rate, changed, now);
+        self.follow.set(follow);
 
         if let Some(window) = window.filter(|_| changed) {
             // Only a switch the eye cannot see: the default for this call.
@@ -291,32 +294,20 @@ impl Context {
                 set_frame_rate(window.ptr().as_ptr().cast(), rate, COMPATIBILITY_DEFAULT)
             };
             debug!("asked for {rate:.1} Hz (status {status})");
-            let watched = rate > 0.0 && !self.deaf.get();
-            self.watch.set(watched.then(|| Watch::new(rate, now)));
         }
 
-        let preferred = if self.deaf.get() { rate } else { 0.0 };
+        let preferred = if follow.is_deaf() { rate } else { 0.0 };
         if preferred != self.preferred.replace(preferred) {
             refresh_rate::prefer(&self.shared.app, preferred);
         }
         rate > 0.0
     }
 
-    /// Sees whether the display runs at the rate the surface asks for.
-    fn watch(&self, at: i64) {
-        let Some(mut watch) = self.watch.take() else { return };
-        match watch.vsync(at) {
-            Some(follows) => {
-                debug!("the display follows the surface's rate: {follows}");
-                self.deaf.set(!follows);
-            },
-            None => self.watch.set(Some(watch)),
-        }
-    }
-
     fn vsync(&self, at: i64) {
         self.posted.set(false);
-        self.watch(at);
+        let mut follow = self.follow.get();
+        follow.vsync(at);
+        self.follow.set(follow);
         let (first, vsyncs, redraws) = self.run.get().unwrap_or((at, 0, 0));
         match self.shared.pacer.on_vsync() {
             Vsync::Draw => {

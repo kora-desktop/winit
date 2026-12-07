@@ -40,9 +40,40 @@ impl Touched {
     }
 }
 
-/// Watches the vsyncs after the app asked for a rate.
+/// Whether the display follows the rate a surface asks for.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Follow {
+    /// Runs until it shows.
+    watch: Option<Watch>,
+    deaf: bool,
+}
+
+impl Follow {
+    /// The surface asks for `rate` now, 0 for none, and did before unless it `changed`.
+    pub(crate) fn asked(&mut self, rate: f32, changed: bool, now: i64) {
+        if rate <= 0.0 {
+            self.watch = None;
+        } else if changed && !self.deaf {
+            self.watch = Some(Watch::new(rate, now));
+        }
+    }
+
+    pub(crate) fn vsync(&mut self, at: i64) {
+        if let Some(follows) = self.watch.as_mut().and_then(|watch| watch.vsync(at)) {
+            self.deaf = !follows;
+            self.watch = None;
+        }
+    }
+
+    /// Whether the display did not follow.
+    pub(crate) fn is_deaf(&self) -> bool {
+        self.deaf
+    }
+}
+
+/// Watches the vsyncs after the surface asked for a rate.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Watch {
+struct Watch {
     asked: i64,
     /// The time between vsyncs at the asked rate.
     period: i64,
@@ -52,13 +83,13 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
-    pub(crate) fn new(rate: f32, now: i64) -> Self {
+    fn new(rate: f32, now: i64) -> Self {
         let period = (1e9 / f64::from(rate)) as i64;
         Self { asked: now, period, last: 0, shortest: i64::MAX, vsyncs: 0 }
     }
 
     /// Returns whether the display runs at the asked rate, once that shows.
-    pub(crate) fn vsync(&mut self, at: i64) -> Option<bool> {
+    fn vsync(&mut self, at: i64) -> Option<bool> {
         let step = at - std::mem::replace(&mut self.last, at);
         if at - self.asked < SETTLE || step > PAUSE {
             (self.shortest, self.vsyncs) = (i64::MAX, 0);
@@ -116,5 +147,22 @@ mod tests {
         // Nothing moved for a second.
         assert_eq!(watch(&mut woken, 2500, 16_667, 7), None);
         assert_eq!(watch(&mut woken, 2617, 11_111, 60), Some(true));
+    }
+
+    #[test]
+    fn a_rate_no_longer_asked_for_is_not_watched() {
+        let slow = |follow: &mut Follow| (0..60).for_each(|n| follow.vsync(n * 16_667_000));
+
+        let mut follow = Follow::default();
+        follow.asked(90.0, true, 0);
+        follow.asked(90.0, false, 10 * MS);
+        // The app left, and its surface with it.
+        follow.asked(0.0, false, 20 * MS);
+        slow(&mut follow);
+        assert!(!follow.is_deaf());
+
+        follow.asked(90.0, true, 0);
+        slow(&mut follow);
+        assert!(follow.is_deaf());
     }
 }
