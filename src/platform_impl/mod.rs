@@ -11,6 +11,10 @@ mod ime_text;
 #[cfg(any(android_platform, test))]
 #[path = "android/pacer.rs"]
 mod android_pacer;
+// When the window asks for the display's fastest rate; its tests run on any host.
+#[cfg(any(android_platform, test))]
+#[path = "android/motion.rs"]
+mod android_motion;
 #[cfg(ios_platform)]
 mod ios;
 // Where the app draws its text, for UIKit's selection; its tests run on any host.
