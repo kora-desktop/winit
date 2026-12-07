@@ -4,44 +4,52 @@
 
 const MS: i64 = 1_000_000;
 
-/// Redraws further apart than this are not one movement: a caret blinks, a clock ticks.
-const GAP: i64 = 60 * MS;
+/// Redraws further apart than this are not one movement: a caret blinks, a text grows.
+const GAP: i64 = 40 * MS;
 /// How long redraws follow each other before they count as movement.
 const RUN: i64 = 100 * MS;
 /// How long the fast rate stays after the last movement, so it does not come and go between
 /// two drags.
 const HOLD: i64 = 500 * MS;
+/// How long a movement keeps the fast rate without a finger: a spinner may turn for minutes.
+const LIMIT: i64 = 5000 * MS;
 
 #[derive(Debug, Default)]
 pub(crate) struct Motion {
     finger_down: bool,
     /// The first and the last redraw of the current run.
     run: Option<(i64, i64)>,
+    /// When redraws began after a rest, or the last finger lifted.
+    since: i64,
     /// When the fast rate ends, unless something moves again.
     until: i64,
 }
 
 impl Motion {
     pub(crate) const fn new() -> Self {
-        Self { finger_down: false, run: None, until: 0 }
+        Self { finger_down: false, run: None, since: 0, until: 0 }
     }
 
     /// A finger came down, or the last one lifted. Returns whether that changed anything.
     pub(crate) fn touch(&mut self, down: bool, now: i64) -> bool {
         if self.finger_down && !down {
             self.until = now + HOLD;
+            self.since = now;
         }
         std::mem::replace(&mut self.finger_down, down) != down
     }
 
     /// The window redraws.
     pub(crate) fn redraw(&mut self, now: i64) {
+        if !self.run.is_some_and(|(_, last)| now - last <= HOLD) {
+            self.since = self.since.max(now);
+        }
         let first = match self.run {
             Some((first, last)) if now - last <= GAP => first,
             _ => now,
         };
         self.run = Some((first, now));
-        if now - first >= RUN {
+        if now - first >= RUN && now - self.since < LIMIT {
             self.until = now + HOLD;
         }
     }
@@ -96,6 +104,40 @@ mod tests {
 
         redraws(&mut motion, 1096, 1112, 16);
         assert!(motion.fast(1112 * MS));
+    }
+
+    #[test]
+    fn a_spinner_does_not_hold_the_rate() {
+        let mut motion = Motion::new();
+        redraws(&mut motion, 1000, 5000, 16);
+        assert!(motion.fast(5000 * MS));
+
+        redraws(&mut motion, 5016, 7000, 16);
+        // A late frame is not a rest.
+        redraws(&mut motion, 7100, 9000, 16);
+        assert!(!motion.fast(9000 * MS));
+
+        motion.touch(true, 9010 * MS);
+        motion.touch(false, 9100 * MS);
+        redraws(&mut motion, 9100, 12000, 16);
+        assert!(motion.fast(12000 * MS), "a finger asks again");
+    }
+
+    #[test]
+    fn an_animation_after_a_rest_asks_again() {
+        let mut motion = Motion::new();
+        redraws(&mut motion, 1000, 9000, 16);
+        redraws(&mut motion, 9600, 9800, 16);
+        assert!(motion.fast(9800 * MS));
+    }
+
+    #[test]
+    fn a_redraw_every_50_ms_does_not_ask() {
+        let mut motion = Motion::new();
+        for now in (0..10_000).step_by(50) {
+            motion.redraw(now * MS);
+            assert!(!motion.fast(now * MS));
+        }
     }
 
     #[test]
