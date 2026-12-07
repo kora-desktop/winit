@@ -6,9 +6,10 @@
 //! looper's poll in `android-activity` does not expect callbacks. `setprop debug.winit.vsync 0`
 //! turns pacing off, for comparing.
 //!
-//! The same thread asks for the display's fastest refresh rate while a finger is down or
-//! something moves, as many phones run an app at 60 Hz until it asks. `setprop
-//! debug.winit.fast 0` turns that off.
+//! The same thread asks for the display's fastest refresh rate while a finger is down and for a
+//! while after, as many phones run an app at 60 Hz until it asks. It asks through the surface,
+//! and where the display does not follow that, through the window's preferred rate too, which
+//! lays the window out again. `setprop debug.winit.fast 0` turns all of it off.
 use std::cell::Cell;
 use std::ffi::{c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -20,7 +21,7 @@ use ndk::looper::{ForeignLooper, ThreadLooper};
 use ndk::native_window::NativeWindow;
 
 use super::{refresh_rate, SharedFlagSetter};
-use crate::platform_impl::android_motion::Motion;
+use crate::platform_impl::android_fast::{Touched, Watch};
 use crate::platform_impl::android_pacer::{Pacer, Vsync};
 
 macro_rules! debug {
@@ -39,10 +40,10 @@ type SetFrameRate = unsafe extern "C" fn(*mut c_void, f32, i8) -> i32;
 /// `ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT`
 const COMPATIBILITY_DEFAULT: i8 = 0;
 /// How often a window at the fast rate that draws nothing looks whether to drop it.
-const LOOK_AGAIN: Duration = Duration::from_millis(100);
+const LOOK_AGAIN: Duration = Duration::from_millis(500);
 
 /// Whether the window may ask for the display's fastest refresh rate.
-pub(crate) static FAST_WHILE_MOVING: AtomicBool = AtomicBool::new(true);
+pub(crate) static FAST_WHILE_TOUCHED: AtomicBool = AtomicBool::new(true);
 
 /// The choreographer and window functions, looked up at run time: `postFrameCallback64` needs
 /// API 29, the refresh rate callback and the window's frame rate API 30, and the app may run on
@@ -95,7 +96,7 @@ struct Shared {
     last_vsync: AtomicI64,
     /// How long after its vsync each redraw began, in microseconds, for the log.
     lags: Mutex<Vec<u32>>,
-    motion: Mutex<Motion>,
+    touched: Mutex<Touched>,
     surface: Mutex<Surface>,
     app: AndroidApp,
 }
@@ -104,7 +105,8 @@ struct Shared {
 #[derive(Default)]
 struct Surface {
     window: Option<NativeWindow>,
-    fast: bool,
+    /// 0 for none.
+    rate: f32,
     /// The display's fastest rate, read when first needed.
     fastest: Option<f32>,
 }
@@ -136,7 +138,7 @@ impl VsyncHandle {
             main: app.create_waker(),
             last_vsync: AtomicI64::new(0),
             lags: Mutex::new(Vec::new()),
-            motion: Mutex::new(Motion::new()),
+            touched: Mutex::new(Touched::new()),
             surface: Mutex::new(Surface::default()),
             app: app.clone(),
         });
@@ -171,15 +173,16 @@ impl VsyncHandle {
 
     /// The first finger came down, or the last one lifted.
     pub(crate) fn touch(&self, down: bool) {
-        if self.shared.motion.lock().unwrap().touch(down, monotonic_nanos()) {
+        if self.shared.touched.lock().unwrap().touch(down, monotonic_nanos()) {
             self.looper.wake();
         }
     }
 
     /// The app has a new surface, or none. A new one asks for no rate yet.
     pub(crate) fn set_surface(&self, window: Option<NativeWindow>) {
-        *self.shared.motion.lock().unwrap() = Motion::new();
+        *self.shared.touched.lock().unwrap() = Touched::new();
         *self.shared.surface.lock().unwrap() = Surface { window, ..Surface::default() };
+        self.looper.wake();
     }
 
     /// The display may have other rates now.
@@ -203,6 +206,12 @@ struct Context {
     run: Cell<Option<(i64, u32, u32)>>,
     last: Cell<i64>,
     period: Cell<i64>,
+    /// Runs after the surface asked for a rate, until it shows whether the display follows.
+    watch: Cell<Option<Watch>>,
+    /// The display does not follow the surface's rate.
+    deaf: Cell<bool>,
+    /// The rate the window prefers.
+    preferred: Cell<f32>,
 }
 
 fn run(functions: Functions, shared: Arc<Shared>, sender: mpsc::SyncSender<Option<ForeignLooper>>) {
@@ -220,6 +229,9 @@ fn run(functions: Functions, shared: Arc<Shared>, sender: mpsc::SyncSender<Optio
         run: Cell::new(None),
         last: Cell::new(0),
         period: Cell::new(0),
+        watch: Cell::new(None),
+        deaf: Cell::new(false),
+        preferred: Cell::new(0.0),
     });
     let data = &*context as *const Context as *mut c_void;
     if let Some(register) = functions.register_refresh_rate_callback {
@@ -257,40 +269,60 @@ impl Context {
     /// Asks for the display's fastest rate, or stops asking. Returns whether it asks now.
     fn ask_for_rate(&self) -> bool {
         let Some(set_frame_rate) = self.functions.set_frame_rate else { return false };
-        let fast = FAST_WHILE_MOVING.load(Ordering::Relaxed)
-            && self.shared.motion.lock().unwrap().fast(monotonic_nanos());
+        let now = monotonic_nanos();
+        let fast = FAST_WHILE_TOUCHED.load(Ordering::Relaxed)
+            && self.shared.touched.lock().unwrap().fast(now);
 
         let mut surface = self.shared.surface.lock().unwrap();
-        if fast == surface.fast {
-            return fast;
-        }
-        let Some(window) = surface.window.clone() else { return false };
-        let rate = if fast {
+        let window = surface.window.clone();
+        let rate = if fast && window.is_some() {
             *surface
                 .fastest
                 .get_or_insert_with(|| refresh_rate::fastest(&self.shared.app).unwrap_or(0.0))
         } else {
             0.0
         };
-        surface.fast = fast;
+        let changed = rate != std::mem::replace(&mut surface.rate, rate);
         drop(surface);
 
-        // Only a switch the eye cannot see: the default for this call.
-        let status =
-            unsafe { set_frame_rate(window.ptr().as_ptr().cast(), rate, COMPATIBILITY_DEFAULT) };
-        debug!("asked for {rate:.1} Hz (status {status})");
-        fast
+        if let Some(window) = window.filter(|_| changed) {
+            // Only a switch the eye cannot see: the default for this call.
+            let status = unsafe {
+                set_frame_rate(window.ptr().as_ptr().cast(), rate, COMPATIBILITY_DEFAULT)
+            };
+            debug!("asked for {rate:.1} Hz (status {status})");
+            let watched = rate > 0.0 && !self.deaf.get();
+            self.watch.set(watched.then(|| Watch::new(rate, now)));
+        }
+
+        let preferred = if self.deaf.get() { rate } else { 0.0 };
+        if preferred != self.preferred.replace(preferred) {
+            refresh_rate::prefer(&self.shared.app, preferred);
+        }
+        rate > 0.0
+    }
+
+    /// Sees whether the display runs at the rate the surface asks for.
+    fn watch(&self, at: i64) {
+        let Some(mut watch) = self.watch.take() else { return };
+        match watch.vsync(at) {
+            Some(follows) => {
+                debug!("the display follows the surface's rate: {follows}");
+                self.deaf.set(!follows);
+            },
+            None => self.watch.set(Some(watch)),
+        }
     }
 
     fn vsync(&self, at: i64) {
         self.posted.set(false);
+        self.watch(at);
         let (first, vsyncs, redraws) = self.run.get().unwrap_or((at, 0, 0));
         match self.shared.pacer.on_vsync() {
             Vsync::Draw => {
                 self.run.set(Some((first, vsyncs + 1, redraws + 1)));
                 self.last.set(at);
                 self.shared.last_vsync.store(at, Ordering::Release);
-                self.shared.motion.lock().unwrap().redraw(at);
                 self.shared.redraw.set();
                 self.shared.main.wake();
             },

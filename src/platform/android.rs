@@ -93,14 +93,14 @@ pub trait ActiveEventLoopExtAndroid {
     fn android_app(&self) -> &AndroidApp;
 }
 
-/// Lets the window ask for the display's fastest refresh rate while a finger is down or something
-/// moves, on Android 11 and later. On by default.
+/// Lets the window ask for the display's fastest refresh rate while a finger is down and for five
+/// seconds after, on Android 11 and later. On by default.
 ///
 /// Turn it off while the app sets a rate itself, such as a video's. A rate the window asks for now
 /// ends within a moment.
-pub fn set_fast_while_moving(allowed: bool) {
+pub fn set_fast_while_touched(allowed: bool) {
     #[cfg(android_platform)]
-    crate::platform_impl::FAST_WHILE_MOVING.store(allowed, std::sync::atomic::Ordering::Relaxed);
+    crate::platform_impl::FAST_WHILE_TOUCHED.store(allowed, std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(android_platform))]
     let _ = allowed;
 }

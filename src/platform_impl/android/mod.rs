@@ -34,7 +34,7 @@ mod refresh_rate;
 mod vsync;
 
 use vsync::VsyncHandle;
-pub(crate) use vsync::FAST_WHILE_MOVING;
+pub(crate) use vsync::FAST_WHILE_TOUCHED;
 
 pub(crate) use crate::cursor::{
     NoCustomCursor as PlatformCustomCursor, NoCustomCursor as PlatformCustomCursorSource,
