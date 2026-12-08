@@ -8,6 +8,7 @@ mod notification_center;
 mod text_input;
 pub(crate) mod text_layout;
 mod view;
+mod vsync_policy;
 mod view_controller;
 mod window;
 
