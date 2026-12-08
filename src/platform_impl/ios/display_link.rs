@@ -14,6 +14,7 @@ use objc2_foundation::{MainThreadMarker, NSInteger};
 use objc2_ui_kit::UIScreen;
 
 use super::app_state;
+use super::vsync_policy::VsyncPolicy;
 
 macro_rules! debug {
     ($($arg:tt)*) => {
@@ -62,6 +63,19 @@ pub(crate) struct DisplayLink {
     /// The first vsync timestamp and the number of vsyncs since the link last resumed.
     run: Cell<Option<(f64, u32)>>,
     last: Cell<f64>,
+    /// A finger is on the screen: the link keeps running, as Flutter's touch rate correction
+    /// does, so UIKit delivers touches at the display's rate and a frame never waits for a
+    /// paused link to resume. Also counts the vsyncs in a row with nothing to draw.
+    policy: Cell<VsyncPolicy>,
+}
+
+/// Whether the link keeps running while touched and for the spare idle vsyncs; on unless the
+/// environment sets `WINIT_IOS_TOUCH_VSYNC=0`, which pauses on the first idle vsync as before.
+fn touch_vsync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(
+        || !matches!(std::env::var_os("WINIT_IOS_TOUCH_VSYNC"), Some(value) if value == "0"),
+    )
 }
 
 impl DisplayLink {
@@ -95,7 +109,13 @@ impl DisplayLink {
             let () = msg_send![&link, addToRunLoop: run_loop, forMode: mode];
         }
 
-        Self { link, _target: target, run: Cell::new(None), last: Cell::new(0.0) }
+        Self {
+            link,
+            _target: target,
+            run: Cell::new(None),
+            last: Cell::new(0.0),
+            policy: Cell::new(VsyncPolicy::default()),
+        }
     }
 
     pub(crate) fn tick(&self, timestamp: f64) {
@@ -104,7 +124,33 @@ impl DisplayLink {
         self.last.set(timestamp);
     }
 
+    /// A vsync passed with nothing to draw; pauses the link unless it should keep running.
+    pub(crate) fn idle(&self) {
+        let mut policy = self.policy.get();
+        let pause = policy.idle(touch_vsync());
+        self.policy.set(policy);
+        if pause {
+            self.set_paused(true);
+        }
+    }
+
+    /// Keeps the link running while `held`, from the touches UIKit hands the view.
+    pub(crate) fn set_held(&self, held: bool) {
+        if !touch_vsync() {
+            return;
+        }
+        let mut policy = self.policy.get();
+        policy.set_held(held);
+        self.policy.set(policy);
+        if held {
+            self.set_paused(false);
+        }
+    }
+
     pub(crate) fn set_paused(&self, paused: bool) {
+        let mut policy = self.policy.get();
+        policy.reset_idle();
+        self.policy.set(policy);
         if paused {
             if let Some((first, ticks)) = self.run.take() {
                 // The vsync that found nothing to draw ends the run, so it does not count.
