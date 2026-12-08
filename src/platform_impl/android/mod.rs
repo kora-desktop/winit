@@ -508,11 +508,10 @@ impl<T: 'static> EventLoop<T> {
                         );
 
                         let logical_key = keycodes::to_logical(key_char, keycode);
-                        let text = match (&logical_key, state) {
-                            (Key::Character(text), event::ElementState::Pressed) => {
-                                Some(text.clone())
-                            },
-                            _ => None,
+                        let text = if state == event::ElementState::Pressed {
+                            logical_key.to_text().map(smol_str::SmolStr::new)
+                        } else {
+                            None
                         };
 
                         let event = event::Event::WindowEvent {
