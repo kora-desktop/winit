@@ -14,6 +14,7 @@ use objc2_foundation::{MainThreadMarker, NSInteger};
 use objc2_ui_kit::UIScreen;
 
 use super::app_state;
+use super::vsync_policy::VsyncPolicy;
 
 macro_rules! debug {
     ($($arg:tt)*) => {
@@ -64,31 +65,17 @@ pub(crate) struct DisplayLink {
     last: Cell<f64>,
     /// A finger is on the screen: the link keeps running, as Flutter's touch rate correction
     /// does, so UIKit delivers touches at the display's rate and a frame never waits for a
-    /// paused link to resume.
-    held: Cell<bool>,
-    /// Vsyncs in a row with nothing to draw.
-    idle: Cell<u32>,
+    /// paused link to resume. Also counts the vsyncs in a row with nothing to draw.
+    policy: Cell<VsyncPolicy>,
 }
 
-/// Vsyncs with nothing to draw before the link pauses. A link resumed right after it paused
-/// fires a vsync late, so a single missed request would cost two refreshes instead of one.
-const IDLE_VSYNCS: u32 = 2;
-
-/// Whether the link keeps running while touched and for [`IDLE_VSYNCS`]; on unless the
+/// Whether the link keeps running while touched and for the spare idle vsyncs; on unless the
 /// environment sets `WINIT_IOS_TOUCH_VSYNC=0`, which pauses on the first idle vsync as before.
 fn touch_vsync() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(
         || !matches!(std::env::var_os("WINIT_IOS_TOUCH_VSYNC"), Some(value) if value == "0"),
     )
-}
-
-/// Whether a vsync with nothing to draw pauses the link.
-pub(crate) fn pause_when_idle(enabled: bool, held: bool, idle: u32) -> bool {
-    if !enabled {
-        return true;
-    }
-    !held && idle >= IDLE_VSYNCS
 }
 
 impl DisplayLink {
@@ -127,8 +114,7 @@ impl DisplayLink {
             _target: target,
             run: Cell::new(None),
             last: Cell::new(0.0),
-            held: Cell::new(false),
-            idle: Cell::new(0),
+            policy: Cell::new(VsyncPolicy::default()),
         }
     }
 
@@ -140,9 +126,10 @@ impl DisplayLink {
 
     /// A vsync passed with nothing to draw; pauses the link unless it should keep running.
     pub(crate) fn idle(&self) {
-        let idle = self.idle.get() + 1;
-        self.idle.set(idle);
-        if pause_when_idle(touch_vsync(), self.held.get(), idle) {
+        let mut policy = self.policy.get();
+        let pause = policy.idle(touch_vsync());
+        self.policy.set(policy);
+        if pause {
             self.set_paused(true);
         }
     }
@@ -152,14 +139,18 @@ impl DisplayLink {
         if !touch_vsync() {
             return;
         }
-        self.held.set(held);
+        let mut policy = self.policy.get();
+        policy.set_held(held);
+        self.policy.set(policy);
         if held {
             self.set_paused(false);
         }
     }
 
     pub(crate) fn set_paused(&self, paused: bool) {
-        self.idle.set(0);
+        let mut policy = self.policy.get();
+        policy.reset_idle();
+        self.policy.set(policy);
         if paused {
             if let Some((first, ticks)) = self.run.take() {
                 // The vsync that found nothing to draw ends the run, so it does not count.
@@ -174,18 +165,5 @@ impl DisplayLink {
 impl Drop for DisplayLink {
     fn drop(&mut self) {
         let () = unsafe { msg_send![&self.link, invalidate] };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::pause_when_idle;
-
-    #[test]
-    fn keeps_running_while_touched_and_for_a_grace() {
-        assert!(!pause_when_idle(true, true, 10));
-        assert!(!pause_when_idle(true, false, 1));
-        assert!(pause_when_idle(true, false, 2));
-        assert!(pause_when_idle(false, true, 1));
     }
 }

@@ -24,6 +24,7 @@ use super::app_state::{self, EventWrapper};
 use super::notification_center::{create_observer, Observers};
 use super::text_input::{MarkedText, TextPosition, TextRange, TextSelectionRect};
 use super::text_layout::{self, TextLayout};
+use super::vsync_policy::phase_holds;
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalPosition;
 use crate::event::{ElementState, Event, Force, Ime, KeyEvent, Touch, TouchPhase, WindowEvent};
@@ -1029,7 +1030,7 @@ impl WinitView {
             };
             let touch_id = touch as *const UITouch as u64;
             let phase = touch.phase();
-            held |= phase == UITouchPhase::Began || phase == UITouchPhase::Moved;
+            held |= phase_holds(phase == UITouchPhase::Began, phase == UITouchPhase::Moved);
             let phase = match phase {
                 UITouchPhase::Began => TouchPhase::Started,
                 UITouchPhase::Moved => TouchPhase::Moved,

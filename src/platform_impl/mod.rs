@@ -27,6 +27,10 @@ mod orbital;
 #[cfg(all(test, not(ios_platform)))]
 #[path = "ios/text_layout.rs"]
 mod text_layout;
+// When the display link keeps running and when it pauses; its tests run on any host.
+#[cfg(all(test, not(ios_platform)))]
+#[path = "ios/vsync_policy.rs"]
+mod ios_vsync_policy;
 #[cfg(web_platform)]
 mod web;
 #[cfg(windows_platform)]
