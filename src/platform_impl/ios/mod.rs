@@ -9,6 +9,7 @@ mod text_input;
 pub(crate) mod text_layout;
 mod view;
 mod view_controller;
+mod vsync_policy;
 mod window;
 
 use std::fmt;
