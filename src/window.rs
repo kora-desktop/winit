@@ -2039,7 +2039,6 @@ pub enum WindowLevel {
 /// - **iOS / Android / Web / Windows / X11 / macOS / Orbital:** Unsupported.
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
 #[non_exhaustive]
-#[derive(Default)]
 pub enum ImePurpose {
     /// No special hints for the IME (default).
     #[default]
