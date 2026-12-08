@@ -22,7 +22,8 @@ use objc2_foundation::{
 };
 use objc2_ui_kit::{UIApplication, UICoordinateSpace, UIView, UIWindow};
 
-use super::display_link::DisplayLink;
+use super::display_link::{self, DisplayLink};
+use super::vsync_policy::{self, Preroll};
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalSize;
 use crate::event::{Event, InnerSizeWriter, StartCause, WindowEvent};
@@ -153,6 +154,12 @@ pub(crate) struct AppState {
     waker: EventLoopWaker,
     display_link: Option<DisplayLink>,
     vsync_redraws: HashSet<Retained<WinitUIWindow>>,
+    /// Fires a lead before a frame due with `ControlFlow::WaitUntil` to start the link early.
+    preroll_timer: EventLoopWaker,
+    /// The frame the pre-roll timer runs the link up to.
+    preroll_due: Option<Instant>,
+    /// The windows that drew on the last vsync, which a drawing run-up redraws.
+    last_drawn: HashSet<Retained<WinitUIWindow>>,
 }
 
 impl AppState {
@@ -170,6 +177,10 @@ impl AppState {
             #[cold]
             fn init_guard(guard: &mut RefMut<'static, Option<AppState>>) {
                 let waker = EventLoopWaker::new(unsafe { CFRunLoopGetMain() });
+                let preroll_timer = EventLoopWaker::with_callback(
+                    unsafe { CFRunLoopGetMain() },
+                    preroll_timer_fired,
+                );
                 **guard = Some(AppState {
                     app_state: Some(AppStateImpl::NotLaunched {
                         queued_windows: Vec::new(),
@@ -180,6 +191,9 @@ impl AppState {
                     waker,
                     display_link: None,
                     vsync_redraws: HashSet::new(),
+                    preroll_timer,
+                    preroll_due: None,
+                    last_drawn: HashSet::new(),
                 });
             }
             init_guard(&mut guard);
@@ -376,9 +390,11 @@ impl AppState {
         queued_gpu_redraws
     }
 
-    fn events_cleared_transition(&mut self) {
+    /// Returns the control flow the loop now sleeps with when it changed, so the run-up to a
+    /// due frame can be planned again.
+    fn events_cleared_transition(&mut self) -> Option<ControlFlow> {
         if !self.has_launched() || self.has_terminated() {
-            return;
+            return None;
         }
         let (waiting_handler, old) = match self.take_state() {
             AppStateImpl::ProcessingRedraws { handler, active_control_flow } => {
@@ -399,6 +415,7 @@ impl AppState {
             {
                 let start = Instant::now();
                 self.set_state(AppStateImpl::Waiting { waiting_handler, start });
+                return None;
             },
             (_, ControlFlow::Wait) => {
                 let start = Instant::now();
@@ -414,6 +431,36 @@ impl AppState {
             (_, ControlFlow::Poll) => {
                 self.set_state(AppStateImpl::PollFinished { waiting_handler });
                 self.waker.start()
+            },
+        }
+        Some(new)
+    }
+
+    /// Starts the display link a lead before a frame due at `due`, so a ProMotion screen that
+    /// slowed down while idle has sped up again when a timer starts an animation.
+    fn plan_preroll(&mut self, mtm: MainThreadMarker, due: Option<Instant>) {
+        let now = Instant::now();
+        let rolling = self.display_link.as_ref().is_some_and(|link| link.prerolling(now));
+        let plan = vsync_policy::plan_preroll(display_link::preroll_lead(), now, due, rolling);
+        self.preroll_due = None;
+        self.preroll_timer.stop();
+        match plan {
+            Preroll::Off => {
+                if let Some(link) = &self.display_link {
+                    link.set_preroll(None);
+                }
+            },
+            Preroll::At(start) => {
+                if let Some(link) = &self.display_link {
+                    link.set_preroll(None);
+                }
+                self.preroll_due = due;
+                self.preroll_timer.start_at(start);
+            },
+            Preroll::Hold(until) => {
+                self.display_link
+                    .get_or_insert_with(|| DisplayLink::new(mtm))
+                    .set_preroll(Some(until));
             },
         }
     }
@@ -480,12 +527,21 @@ pub(crate) fn display_link_fired(mtm: MainThreadMarker, timestamp: f64) {
     if let Some(link) = &this.display_link {
         link.tick(timestamp);
     }
-    let windows = mem::take(&mut this.vsync_redraws);
+    let mut windows = mem::take(&mut this.vsync_redraws);
+    if windows.is_empty()
+        && display_link::preroll_draws()
+        && this.display_link.as_ref().is_some_and(|link| link.prerolling(Instant::now()))
+    {
+        windows = this.last_drawn.clone();
+    }
     if windows.is_empty() {
         if let Some(link) = &this.display_link {
             link.idle();
         }
         return;
+    }
+    if display_link::preroll_draws() {
+        this.last_drawn.clone_from(&windows);
     }
     match this.state_mut() {
         &mut AppStateImpl::NotLaunched { ref mut queued_gpu_redraws, .. }
@@ -747,7 +803,28 @@ pub fn handle_main_events_cleared(mtm: MainThreadMarker) {
 }
 
 pub fn handle_events_cleared(mtm: MainThreadMarker) {
-    AppState::get_mut(mtm).events_cleared_transition();
+    let mut this = AppState::get_mut(mtm);
+    match this.events_cleared_transition() {
+        Some(ControlFlow::WaitUntil(due)) => this.plan_preroll(mtm, Some(due)),
+        Some(_) => this.plan_preroll(mtm, None),
+        None => {},
+    }
+}
+
+/// The lead before a due frame has come: the link runs from here until the frame.
+extern "C" fn preroll_timer_fired(_timer: CFRunLoopTimerRef, _info: *mut c_void) {
+    // SAFETY: the timer is on the main run loop.
+    let mtm = unsafe { MainThreadMarker::new_unchecked() };
+    let mut this = AppState::get_mut(mtm);
+    // The timer repeats so it can be moved; this keeps it from firing again on every pass.
+    this.preroll_timer.stop();
+    if this.has_terminated() {
+        return;
+    }
+    let Some(due) = this.preroll_due.take() else {
+        return;
+    };
+    this.display_link.get_or_insert_with(|| DisplayLink::new(mtm)).set_preroll(Some(due));
 }
 
 pub(crate) fn terminated(application: &UIApplication) {
@@ -824,6 +901,13 @@ impl Drop for EventLoopWaker {
 impl EventLoopWaker {
     fn new(rl: CFRunLoopRef) -> EventLoopWaker {
         extern "C" fn wakeup_main_loop(_timer: CFRunLoopTimerRef, _info: *mut c_void) {}
+        Self::with_callback(rl, wakeup_main_loop)
+    }
+
+    fn with_callback(
+        rl: CFRunLoopRef,
+        callback: extern "C" fn(CFRunLoopTimerRef, *mut c_void),
+    ) -> EventLoopWaker {
         unsafe {
             // Create a timer with a 0.1µs interval (1ns does not work) to mimic polling.
             // It is initially setup with a first fire time really far into the
@@ -834,7 +918,7 @@ impl EventLoopWaker {
                 0.000_000_1,
                 0,
                 0,
-                wakeup_main_loop,
+                callback,
                 ptr::null_mut(),
             );
             CFRunLoopAddTimer(rl, timer, kCFRunLoopCommonModes);
