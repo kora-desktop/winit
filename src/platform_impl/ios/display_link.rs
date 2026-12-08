@@ -13,8 +13,7 @@ use objc2::{
 use objc2_foundation::{MainThreadMarker, NSInteger};
 use objc2_ui_kit::UIScreen;
 
-use super::app_state;
-use super::signpost;
+use super::{app_state, signpost};
 use super::vsync_policy::VsyncPolicy;
 
 macro_rules! debug {
@@ -25,7 +24,6 @@ macro_rules! debug {
 
 #[link(name = "QuartzCore", kind = "framework")]
 extern "C" {
-    #[cfg(feature = "frame-trace")]
     fn CACurrentMediaTime() -> f64;
 }
 
