@@ -5,6 +5,7 @@ mod display_link;
 mod event_loop;
 mod monitor;
 mod notification_center;
+mod signpost;
 mod text_input;
 pub(crate) mod text_layout;
 mod view;

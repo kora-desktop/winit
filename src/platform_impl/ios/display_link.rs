@@ -14,6 +14,7 @@ use objc2_foundation::{MainThreadMarker, NSInteger};
 use objc2_ui_kit::UIScreen;
 
 use super::app_state;
+use super::signpost;
 use super::vsync_policy::VsyncPolicy;
 
 macro_rules! debug {
@@ -23,7 +24,10 @@ macro_rules! debug {
 }
 
 #[link(name = "QuartzCore", kind = "framework")]
-extern "C" {}
+extern "C" {
+    #[cfg(feature = "frame-trace")]
+    fn CACurrentMediaTime() -> f64;
+}
 
 #[repr(C)]
 struct FrameRateRange {
@@ -52,6 +56,17 @@ declare_class!(
         #[method(tick:)]
         fn tick(&self, link: &AnyObject) {
             let timestamp: f64 = unsafe { msg_send![link, timestamp] };
+            signpost::mark_with(|| {
+                let target: f64 = unsafe { msg_send![link, targetTimestamp] };
+                let period: f64 = unsafe { msg_send![link, duration] };
+                let now = unsafe { CACurrentMediaTime() };
+                // How long this vsync's frame has until its deadline, and the frame period.
+                format!(
+                    "vsync lead={} period={}",
+                    ((target - now) * 1e6).round(),
+                    (period * 1e6).round()
+                )
+            });
             app_state::display_link_fired(MainThreadMarker::from(self), timestamp);
         }
     }
@@ -158,6 +173,14 @@ impl DisplayLink {
                 debug!("paused after {} vsyncs in {seconds:.3} s", ticks.saturating_sub(1));
             }
         }
+        signpost::mark_with(|| {
+            let was: Bool = unsafe { msg_send![&self.link, isPaused] };
+            match (was.as_bool(), paused) {
+                (false, true) => "link paused".to_owned(),
+                (true, false) => "link resumed".to_owned(),
+                _ => String::new(),
+            }
+        });
         let () = unsafe { msg_send![&self.link, setPaused: Bool::new(paused)] };
     }
 }
