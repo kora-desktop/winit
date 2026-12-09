@@ -23,11 +23,13 @@ use objc2_foundation::{
 use objc2_ui_kit::{UIApplication, UICoordinateSpace, UIView, UIWindow};
 
 use super::display_link::{self, DisplayLink};
-use super::vsync_policy::{self, Preroll};
+use super::signpost;
+use super::vsync_policy::{self, Preroll, TouchSample, TouchTrack};
 use super::window::WinitUIWindow;
-use crate::dpi::PhysicalSize;
-use crate::event::{Event, InnerSizeWriter, StartCause, WindowEvent};
+use crate::dpi::{PhysicalPosition, PhysicalSize};
+use crate::event::{Event, InnerSizeWriter, StartCause, Touch, TouchPhase, WindowEvent};
 use crate::event_loop::{ActiveEventLoop as RootActiveEventLoop, ControlFlow};
+use crate::platform_impl::platform::DEVICE_ID;
 use crate::window::WindowId as RootWindowId;
 
 macro_rules! bug {
@@ -160,6 +162,8 @@ pub(crate) struct AppState {
     preroll_due: Option<Instant>,
     /// The windows that drew on the last vsync, which a drawing run-up redraws.
     last_drawn: HashSet<Retained<WinitUIWindow>>,
+    /// The fingers that are down, for the vsyncs that pass without a touch from one of them.
+    touch_tracks: Vec<(u64, RootWindowId, TouchTrack)>,
 }
 
 impl AppState {
@@ -194,6 +198,7 @@ impl AppState {
                     preroll_timer,
                     preroll_due: None,
                     last_drawn: HashSet::new(),
+                    touch_tracks: Vec::new(),
                 });
             }
             init_guard(&mut guard);
@@ -522,10 +527,68 @@ pub(crate) fn set_touch_held(mtm: MainThreadMarker, held: bool) {
 
 /// Queues the windows waiting for a vsync; they get `RedrawRequested` before the run loop
 /// sleeps again. Pauses the link once vsyncs pass with nothing to draw and no finger is down.
-pub(crate) fn display_link_fired(mtm: MainThreadMarker, timestamp: f64) {
+/// Follows each finger that is down, from the touches UIKit hands the view.
+pub(crate) fn track_touch(
+    mtm: MainThreadMarker,
+    window_id: RootWindowId,
+    id: u64,
+    phase: TouchPhase,
+    sample: TouchSample,
+) {
+    if !display_link::touch_resample() {
+        return;
+    }
+    let mut this = AppState::get_mut(mtm);
+    let tracks = &mut this.touch_tracks;
+    let found = tracks.iter().position(|(touch, ..)| *touch == id);
+    match (phase, found) {
+        (TouchPhase::Started, Some(i)) => tracks[i] = (id, window_id, TouchTrack::began(sample)),
+        (TouchPhase::Started, None) | (TouchPhase::Moved, None) => {
+            tracks.push((id, window_id, TouchTrack::began(sample)))
+        },
+        (TouchPhase::Moved, Some(i)) => tracks[i].2.moved(sample),
+        (TouchPhase::Ended | TouchPhase::Cancelled, Some(i)) => {
+            let _ = tracks.swap_remove(i);
+        },
+        (TouchPhase::Ended | TouchPhase::Cancelled, None) => {},
+    }
+}
+
+/// A `Touch` moved one vsync on for each finger whose source sent none since the last vsync.
+/// The app handles it before the run loop sleeps and asks for the next vsync's frame, as it
+/// does for a real touch.
+fn resampled_touches(this: &mut AppState, period: f64) -> Vec<EventWrapper> {
+    let mut events = Vec::new();
+    for (id, window_id, track) in &mut this.touch_tracks {
+        if let Some((x, y)) = track.vsync(period) {
+            signpost::mark_with(|| format!("touch Resampled {id}"));
+            events.push(EventWrapper::StaticEvent(Event::WindowEvent {
+                window_id: *window_id,
+                event: WindowEvent::Touch(Touch {
+                    device_id: DEVICE_ID,
+                    id: *id,
+                    location: PhysicalPosition::new(x, y),
+                    force: None,
+                    phase: TouchPhase::Moved,
+                }),
+            }));
+        }
+    }
+    events
+}
+
+pub(crate) fn display_link_fired(mtm: MainThreadMarker, timestamp: f64, period: f64) {
     let mut this = AppState::get_mut(mtm);
     if let Some(link) = &this.display_link {
         link.tick(timestamp);
+    }
+    if !this.touch_tracks.is_empty() {
+        let touches = resampled_touches(&mut this, period);
+        if !touches.is_empty() {
+            drop(this);
+            handle_nonuser_events(mtm, touches);
+            this = AppState::get_mut(mtm);
+        }
     }
     let mut windows = mem::take(&mut this.vsync_redraws);
     if windows.is_empty()

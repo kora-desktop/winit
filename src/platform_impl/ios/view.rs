@@ -25,7 +25,7 @@ use super::notification_center::{create_observer, Observers};
 use super::signpost;
 use super::text_input::{MarkedText, TextPosition, TextRange, TextSelectionRect};
 use super::text_layout::{self, TextLayout};
-use super::vsync_policy::phase_holds;
+use super::vsync_policy::{phase_holds, TouchSample};
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalPosition;
 use crate::event::{ElementState, Event, Force, Ime, KeyEvent, Touch, TouchPhase, WindowEvent};
@@ -1049,6 +1049,14 @@ impl WinitView {
                 )
             };
             signpost::mark_with(|| format!("touch {phase:?} {touch_id}"));
+            let timestamp: f64 = unsafe { msg_send![&*touch, timestamp] };
+            app_state::track_touch(
+                MainThreadMarker::new().unwrap(),
+                RootWindowId(window.id()),
+                touch_id,
+                phase,
+                TouchSample { t: timestamp, x: physical_location.x, y: physical_location.y },
+            );
             touch_events.push(EventWrapper::StaticEvent(Event::WindowEvent {
                 window_id: RootWindowId(window.id()),
                 event: WindowEvent::Touch(Touch {

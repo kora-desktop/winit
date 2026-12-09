@@ -55,10 +55,10 @@ declare_class!(
         #[method(tick:)]
         fn tick(&self, link: &AnyObject) {
             let timestamp: f64 = unsafe { msg_send![link, timestamp] };
+            let target: f64 = unsafe { msg_send![link, targetTimestamp] };
+            // `duration` is the top rate; the real frame period is the span to the target.
+            let period = target - timestamp;
             signpost::mark_with(|| {
-                let target: f64 = unsafe { msg_send![link, targetTimestamp] };
-                // `duration` is the top rate; the real frame period is the span to the target.
-                let period = target - timestamp;
                 let now = unsafe { CACurrentMediaTime() };
                 // How long this vsync's frame has until its deadline, and the frame period.
                 format!(
@@ -67,7 +67,7 @@ declare_class!(
                     (period * 1e6).round()
                 )
             });
-            app_state::display_link_fired(MainThreadMarker::from(self), timestamp);
+            app_state::display_link_fired(MainThreadMarker::from(self), timestamp, period);
         }
     }
 );
@@ -101,6 +101,16 @@ pub(crate) fn preroll_lead() -> Duration {
     static LEAD: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *LEAD.get_or_init(|| {
         vsync_policy::preroll_lead(std::env::var("WINIT_IOS_PREROLL_MS").ok().as_deref())
+    })
+}
+
+/// Whether a vsync with no new touch from a finger that is down gets one resampled, so a touch
+/// source that skips samples still asks for a frame every vsync: on unless
+/// `WINIT_IOS_TOUCH_RESAMPLE=0`.
+pub(crate) fn touch_resample() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        vsync_policy::touch_resample(std::env::var("WINIT_IOS_TOUCH_RESAMPLE").ok().as_deref())
     })
 }
 
