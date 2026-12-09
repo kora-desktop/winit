@@ -56,7 +56,8 @@ declare_class!(
             let timestamp: f64 = unsafe { msg_send![link, timestamp] };
             signpost::mark_with(|| {
                 let target: f64 = unsafe { msg_send![link, targetTimestamp] };
-                let period: f64 = unsafe { msg_send![link, duration] };
+                // `duration` is the top rate; the real frame period is the span to the target.
+                let period = target - timestamp;
                 let now = unsafe { CACurrentMediaTime() };
                 // How long this vsync's frame has until its deadline, and the frame period.
                 format!(
