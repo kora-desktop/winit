@@ -13,8 +13,8 @@ use objc2::{
 use objc2_foundation::{MainThreadMarker, NSInteger};
 use objc2_ui_kit::UIScreen;
 
-use super::{app_state, signpost};
 use super::vsync_policy::VsyncPolicy;
+use super::{app_state, signpost};
 
 macro_rules! debug {
     ($($arg:tt)*) => {
