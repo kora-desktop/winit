@@ -35,11 +35,14 @@ impl Pacer {
     /// is being drawn and the caller draws at once (and wakes the vsync thread to start the
     /// callbacks for the frames after it); otherwise the redraw waits for the next vsync.
     pub(crate) fn request_now(&self) -> bool {
-        if !self.running.swap(true, Ordering::AcqRel) {
-            return true;
-        }
+        // Marked before `running` is read, as in `request`, so a vsync that rests meanwhile sees it.
         self.requested.store(true, Ordering::Release);
-        false
+        if self.running.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        // The frame drawn now serves the request: the vsync after it has nothing to draw.
+        self.requested.store(false, Ordering::Release);
+        true
     }
 
     pub(crate) fn running(&self) -> bool {
