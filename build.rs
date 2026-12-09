@@ -22,6 +22,13 @@ fn main() {
         orbital_platform: { redox },
     }
 
+    // The signpost macros need literal names, so profiling builds mark through C on iOS.
+    #[cfg(feature = "frame-trace")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+        println!("cargo:rerun-if-changed=src/platform_impl/ios/signpost.c");
+        cc::Build::new().file("src/platform_impl/ios/signpost.c").compile("winit_signpost");
+    }
+
     // Winit defined cfgs.
     println!("cargo:rustc-check-cfg=cfg(unreleased_changelogs)");
 }
