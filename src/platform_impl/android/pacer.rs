@@ -3,6 +3,9 @@
 #![cfg_attr(not(android_platform), allow(dead_code))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Sequentially consistent throughout: a request writes `requested` and then reads `running`, the
+/// vsync writes `running` and then reads `requested`, and with weaker orderings both can read the
+/// old value, which leaves a request that no vsync serves.
 #[derive(Debug, Default)]
 pub(crate) struct Pacer {
     /// A redraw waits for the next vsync.
@@ -27,8 +30,8 @@ impl Pacer {
     /// Asks for a redraw on the next vsync. Returns `true` when vsync callbacks rest and the
     /// caller must wake the vsync thread to start them.
     pub(crate) fn request(&self) -> bool {
-        self.requested.store(true, Ordering::Release);
-        !self.running.swap(true, Ordering::AcqRel)
+        self.requested.store(true, Ordering::SeqCst);
+        !self.running.swap(true, Ordering::SeqCst)
     }
 
     /// Asks for a redraw that may run now: returns `true` when vsync callbacks rested, so nothing
@@ -36,29 +39,29 @@ impl Pacer {
     /// callbacks for the frames after it); otherwise the redraw waits for the next vsync.
     pub(crate) fn request_now(&self) -> bool {
         // Marked before `running` is read, as in `request`, so a vsync that rests meanwhile sees it.
-        self.requested.store(true, Ordering::Release);
-        if self.running.swap(true, Ordering::AcqRel) {
+        self.requested.store(true, Ordering::SeqCst);
+        if self.running.swap(true, Ordering::SeqCst) {
             return false;
         }
         // The frame drawn now serves the request: the vsync after it has nothing to draw.
-        self.requested.store(false, Ordering::Release);
+        self.requested.store(false, Ordering::SeqCst);
         true
     }
 
     pub(crate) fn running(&self) -> bool {
-        self.running.load(Ordering::Acquire)
+        self.running.load(Ordering::SeqCst)
     }
 
     /// Called at each vsync, on the vsync thread only.
     pub(crate) fn on_vsync(&self) -> Vsync {
-        if self.requested.swap(false, Ordering::AcqRel) {
+        if self.requested.swap(false, Ordering::SeqCst) {
             return Vsync::Draw;
         }
-        self.running.store(false, Ordering::Release);
+        self.running.store(false, Ordering::SeqCst);
         // A request between the swap and the store found `running` still set and woke nobody:
         // take the callbacks back and draw it on this vsync.
-        if self.requested.load(Ordering::Acquire) && !self.running.swap(true, Ordering::AcqRel) {
-            self.requested.store(false, Ordering::Release);
+        if self.requested.load(Ordering::SeqCst) && !self.running.swap(true, Ordering::SeqCst) {
+            self.requested.store(false, Ordering::SeqCst);
             return Vsync::Draw;
         }
         Vsync::Rest
@@ -67,7 +70,7 @@ impl Pacer {
     /// A request nobody will serve: it waits, but no vsync callback will come for it.
     #[cfg(test)]
     fn stranded(&self) -> bool {
-        self.requested.load(Ordering::Acquire) && !self.running.load(Ordering::Acquire)
+        self.requested.load(Ordering::SeqCst) && !self.running.load(Ordering::SeqCst)
     }
 }
 
