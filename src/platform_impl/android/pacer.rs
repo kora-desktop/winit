@@ -31,6 +31,17 @@ impl Pacer {
         !self.running.swap(true, Ordering::AcqRel)
     }
 
+    /// Asks for a redraw that may run now: returns `true` when vsync callbacks rested, so nothing
+    /// is being drawn and the caller draws at once (and wakes the vsync thread to start the
+    /// callbacks for the frames after it); otherwise the redraw waits for the next vsync.
+    pub(crate) fn request_now(&self) -> bool {
+        if !self.running.swap(true, Ordering::AcqRel) {
+            return true;
+        }
+        self.requested.store(true, Ordering::Release);
+        false
+    }
+
     pub(crate) fn running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }
@@ -92,6 +103,45 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(pacer.on_vsync(), Vsync::Draw);
             assert!(!pacer.request(), "running vsyncs need no wake-up");
+        }
+    }
+
+    #[test]
+    fn a_request_after_a_rest_draws_now_and_the_next_waits_for_a_vsync() {
+        let pacer = Pacer::new();
+        assert!(pacer.request_now(), "nothing runs: draw at once");
+        assert!(pacer.running(), "the callbacks start for the frames after it");
+        assert!(!pacer.request_now(), "a second request waits for the vsync");
+        assert_eq!(pacer.on_vsync(), Vsync::Draw);
+        assert_eq!(pacer.on_vsync(), Vsync::Rest);
+    }
+
+    #[test]
+    fn a_frame_drawn_now_is_not_drawn_again_on_the_vsync() {
+        let pacer = Pacer::new();
+        assert!(pacer.request_now());
+        assert_eq!(pacer.on_vsync(), Vsync::Rest);
+        assert!(!pacer.running());
+    }
+
+    #[test]
+    fn a_request_now_racing_the_rest_is_never_stranded() {
+        for _ in 0..20_000 {
+            let pacer = Arc::new(Pacer::new());
+            pacer.request();
+            assert_eq!(pacer.on_vsync(), Vsync::Draw);
+
+            let requester = {
+                let pacer = pacer.clone();
+                std::thread::spawn(move || pacer.request_now())
+            };
+            let vsync = pacer.on_vsync();
+            let drew_now = requester.join().unwrap();
+
+            assert!(!pacer.stranded(), "request lost: vsync {vsync:?}, drew now {drew_now}");
+            if drew_now {
+                assert!(pacer.running(), "a frame drawn now starts the callbacks after it");
+            }
         }
     }
 
