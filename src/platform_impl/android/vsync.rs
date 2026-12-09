@@ -6,6 +6,15 @@
 //! looper's poll in `android-activity` does not expect callbacks. `setprop debug.winit.vsync 0`
 //! turns pacing off, for comparing.
 //!
+//! A redraw asked for while nothing is drawn (the first after a rest, such as the first move of a
+//! touch) runs at once instead of at the next vsync, which is up to a refresh away. It stands for
+//! the next vsync's frame: that vsync draws nothing and the frames after it are paced again, so
+//! the app still draws at most one frame per refresh. `setprop debug.winit.drawnow 0` waits for
+//! the vsync instead, and `2` also draws on the next vsync, for comparing: that is a second frame
+//! in one refresh, and where one frame takes well under a refresh (a 60 Hz display) both reach
+//! the buffer queue before the display takes one, and the frames of the drag then wait for a
+//! buffer.
+//!
 //! The same thread asks for the display's fastest refresh rate while a finger is down and for a
 //! while after, as many phones run an app at 60 Hz until it asks. It asks through the surface,
 //! and where the display does not follow that, through the window's preferred rate too, which
@@ -90,6 +99,7 @@ impl Functions {
 
 struct Shared {
     pacer: Pacer,
+    draw_now: DrawNow,
     exit: AtomicBool,
     redraw: SharedFlagSetter,
     main: AndroidAppWaker,
@@ -100,6 +110,17 @@ struct Shared {
     touched: Mutex<Touched>,
     surface: Mutex<Surface>,
     app: AndroidApp,
+}
+
+/// When the first redraw after a rest runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawNow {
+    /// At the next vsync.
+    Off,
+    /// At once, in place of the next vsync's frame.
+    Ahead,
+    /// At once, and the next vsync may draw again.
+    Extra,
 }
 
 /// The surface the app draws to, and the frame rate it asks for.
@@ -133,8 +154,17 @@ impl VsyncHandle {
             debug!("never asks for the fastest rate (debug.winit.fast is 0)");
             functions.set_frame_rate = None;
         }
+        let draw_now = match system_property(c"debug.winit.drawnow").as_deref() {
+            Some("0") => DrawNow::Off,
+            Some("2") => DrawNow::Extra,
+            _ => DrawNow::Ahead,
+        };
+        if draw_now != DrawNow::Ahead {
+            debug!("the first redraw after a rest: {draw_now:?} (debug.winit.drawnow)");
+        }
         let shared = Arc::new(Shared {
             pacer: Pacer::new(),
+            draw_now,
             exit: AtomicBool::new(false),
             redraw,
             main: app.create_waker(),
@@ -155,7 +185,17 @@ impl VsyncHandle {
     }
 
     pub(crate) fn request(&self) {
-        if self.shared.pacer.request() {
+        if self.shared.draw_now == DrawNow::Off {
+            if self.shared.pacer.request() {
+                self.looper.wake();
+            }
+            return;
+        }
+        if self.shared.pacer.request_now(self.shared.draw_now == DrawNow::Ahead) {
+            // No vsync is behind this frame, so its lag is not logged.
+            self.shared.last_vsync.store(0, Ordering::Release);
+            self.shared.redraw.set();
+            self.shared.main.wake();
             self.looper.wake();
         }
     }
@@ -330,6 +370,7 @@ impl Context {
                 self.shared.redraw.set();
                 self.shared.main.wake();
             },
+            Vsync::Wait => self.run.set(Some((first, vsyncs + 1, redraws))),
             Vsync::Rest => {
                 self.run.set(None);
                 self.log_run(first, vsyncs, redraws);
