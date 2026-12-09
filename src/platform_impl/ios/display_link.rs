@@ -2,6 +2,7 @@
 //! its full rate. On ProMotion iPhones the rate goes above 60 Hz only when the app's Info.plist
 //! sets `CADisableMinimumFrameDurationOnPhone`.
 use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use core_foundation::runloop::kCFRunLoopCommonModes;
 use objc2::encode::{Encode, Encoding};
@@ -13,7 +14,7 @@ use objc2::{
 use objc2_foundation::{MainThreadMarker, NSInteger};
 use objc2_ui_kit::UIScreen;
 
-use super::vsync_policy::VsyncPolicy;
+use super::vsync_policy::{self, VsyncPolicy};
 use super::{app_state, signpost};
 
 macro_rules! debug {
@@ -80,6 +81,8 @@ pub(crate) struct DisplayLink {
     /// does, so UIKit delivers touches at the display's rate and a frame never waits for a
     /// paused link to resume. Also counts the vsyncs in a row with nothing to draw.
     policy: Cell<VsyncPolicy>,
+    /// Vsyncs run ahead of a due frame since the run-up began, and the last interval between two.
+    preroll: Cell<Option<(u32, f64)>>,
 }
 
 /// Whether the link keeps running while touched and for the spare idle vsyncs; on unless the
@@ -88,6 +91,24 @@ fn touch_vsync() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(
         || !matches!(std::env::var_os("WINIT_IOS_TOUCH_VSYNC"), Some(value) if value == "0"),
+    )
+}
+
+/// How long before a frame scheduled with `ControlFlow::WaitUntil` the link resumes:
+/// `WINIT_IOS_PREROLL_MS`, 100 ms unless set; `0` turns the run-up off.
+pub(crate) fn preroll_lead() -> Duration {
+    static LEAD: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *LEAD.get_or_init(|| {
+        vsync_policy::preroll_lead(std::env::var("WINIT_IOS_PREROLL_MS").ok().as_deref())
+    })
+}
+
+/// Whether the run-up also redraws the windows that drew last, with `WINIT_IOS_PREROLL_DRAW=1`,
+/// for when a running link alone does not raise the screen's rate. Off by default.
+pub(crate) fn preroll_draws() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(
+        || matches!(std::env::var_os("WINIT_IOS_PREROLL_DRAW"), Some(value) if value == "1"),
     )
 }
 
@@ -128,22 +149,61 @@ impl DisplayLink {
             run: Cell::new(None),
             last: Cell::new(0.0),
             policy: Cell::new(VsyncPolicy::default()),
+            preroll: Cell::new(None),
         }
     }
 
     pub(crate) fn tick(&self, timestamp: f64) {
         let (first, ticks) = self.run.get().unwrap_or((timestamp, 0));
         self.run.set(Some((first, ticks + 1)));
+        self.note_preroll_end(Instant::now());
+        if let Some((vsyncs, _)) = self.preroll.get() {
+            let interval = if ticks > 0 { timestamp - self.last.get() } else { 0.0 };
+            self.preroll.set(Some((vsyncs + 1, interval)));
+        }
         self.last.set(timestamp);
     }
 
     /// A vsync passed with nothing to draw; pauses the link unless it should keep running.
     pub(crate) fn idle(&self) {
+        let now = Instant::now();
         let mut policy = self.policy.get();
-        let pause = policy.idle(touch_vsync());
+        let pause = policy.idle(touch_vsync(), now);
         self.policy.set(policy);
         if pause {
             self.set_paused(true);
+        }
+    }
+
+    /// Runs the link from now until a frame due at `until`, so a ProMotion screen has sped up
+    /// by the time the frame comes; `None` stops holding it.
+    pub(crate) fn set_preroll(&self, until: Option<Instant>) {
+        let mut policy = self.policy.get();
+        policy.set_preroll(until);
+        self.policy.set(policy);
+        if until.is_some() {
+            if self.preroll.get().is_none() {
+                self.preroll.set(Some((0, 0.0)));
+            }
+            self.set_paused(false);
+        } else {
+            self.note_preroll_end(Instant::now());
+        }
+    }
+
+    /// Whether the link runs ahead of a frame still to come.
+    pub(crate) fn prerolling(&self, now: Instant) -> bool {
+        self.policy.get().prerolling(now)
+    }
+
+    /// Logs how many vsyncs a finished run-up took and the last interval, which is the screen's
+    /// rate by then.
+    fn note_preroll_end(&self, now: Instant) {
+        if self.prerolling(now) {
+            return;
+        }
+        if let Some((vsyncs, interval)) = self.preroll.take() {
+            debug!("ran {vsyncs} vsyncs ahead of a due frame, last {:.2} ms apart", interval * 1e3);
         }
     }
 
