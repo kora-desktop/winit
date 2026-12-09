@@ -166,7 +166,7 @@ mod tests {
                 frames += u32::from(pacer.request_now(true));
                 vsyncs += 1;
                 frames += u32::from(pacer.on_vsync() == Vsync::Draw);
-                assert!(frames <= vsyncs + 1, "{frames} frames for {vsyncs} vsyncs");
+                assert!(frames <= vsyncs, "{frames} frames for {vsyncs} vsyncs");
             }
             // The finger lifts: the pending frame is drawn, then the callbacks rest.
             while pacer.running() {
