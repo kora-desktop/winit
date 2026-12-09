@@ -22,6 +22,7 @@ use objc2_ui_kit::{
 
 use super::app_state::{self, EventWrapper};
 use super::notification_center::{create_observer, Observers};
+use super::signpost;
 use super::text_input::{MarkedText, TextPosition, TextRange, TextSelectionRect};
 use super::text_layout::{self, TextLayout};
 use super::vsync_policy::phase_holds;
@@ -1047,6 +1048,7 @@ impl WinitView {
                     scale_factor as f64,
                 )
             };
+            signpost::mark_with(|| format!("touch {phase:?} {touch_id}"));
             touch_events.push(EventWrapper::StaticEvent(Event::WindowEvent {
                 window_id: RootWindowId(window.id()),
                 event: WindowEvent::Touch(Touch {
