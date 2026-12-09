@@ -4,7 +4,9 @@
 //!
 //! The callbacks run on a thread of their own: the choreographer needs a looper, and the main
 //! looper's poll in `android-activity` does not expect callbacks. `setprop debug.winit.vsync 0`
-//! turns pacing off, for comparing.
+//! turns pacing off, for comparing. With `setprop debug.winit.drawnow 1`, a redraw asked for while
+//! nothing is drawn (the first after a rest, such as the first move of a touch) runs at once
+//! instead of at the next vsync; the frames after it are paced again.
 //!
 //! The same thread asks for the display's fastest refresh rate while a finger is down and for a
 //! while after, as many phones run an app at 60 Hz until it asks. It asks through the surface,
@@ -90,6 +92,8 @@ impl Functions {
 
 struct Shared {
     pacer: Pacer,
+    /// The first redraw after a rest runs at once.
+    draw_now: bool,
     exit: AtomicBool,
     redraw: SharedFlagSetter,
     main: AndroidAppWaker,
@@ -133,8 +137,13 @@ impl VsyncHandle {
             debug!("never asks for the fastest rate (debug.winit.fast is 0)");
             functions.set_frame_rate = None;
         }
+        let draw_now = system_property(c"debug.winit.drawnow").as_deref() == Some("1");
+        if draw_now {
+            debug!("the first redraw after a rest runs at once (debug.winit.drawnow is 1)");
+        }
         let shared = Arc::new(Shared {
             pacer: Pacer::new(),
+            draw_now,
             exit: AtomicBool::new(false),
             redraw,
             main: app.create_waker(),
@@ -155,7 +164,17 @@ impl VsyncHandle {
     }
 
     pub(crate) fn request(&self) {
-        if self.shared.pacer.request() {
+        if !self.shared.draw_now {
+            if self.shared.pacer.request() {
+                self.looper.wake();
+            }
+            return;
+        }
+        if self.shared.pacer.request_now() {
+            // No vsync is behind this frame, so its lag is not logged.
+            self.shared.last_vsync.store(0, Ordering::Release);
+            self.shared.redraw.set();
+            self.shared.main.wake();
             self.looper.wake();
         }
     }
