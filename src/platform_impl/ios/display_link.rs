@@ -186,7 +186,10 @@ impl DisplayLink {
             if self.preroll.get().is_none() {
                 self.preroll.set(Some((0, 0.0)));
             }
-            self.set_paused(false);
+            let due = until
+                .map_or(Duration::ZERO, |at| at.saturating_duration_since(Instant::now()))
+                .as_micros();
+            self.set_link_paused(false, || format!("link preroll {due}"));
         } else {
             self.note_preroll_end(Instant::now());
         }
@@ -222,6 +225,11 @@ impl DisplayLink {
     }
 
     pub(crate) fn set_paused(&self, paused: bool) {
+        self.set_link_paused(paused, || "link resumed".to_owned());
+    }
+
+    /// Pauses or resumes the link; `resumed` names the mark for a resume.
+    fn set_link_paused(&self, paused: bool, resumed: impl FnOnce() -> String) {
         let mut policy = self.policy.get();
         policy.reset_idle();
         self.policy.set(policy);
@@ -236,7 +244,7 @@ impl DisplayLink {
             let was: Bool = unsafe { msg_send![&self.link, isPaused] };
             match (was.as_bool(), paused) {
                 (false, true) => "link paused".to_owned(),
-                (true, false) => "link resumed".to_owned(),
+                (true, false) => resumed(),
                 _ => String::new(),
             }
         });
