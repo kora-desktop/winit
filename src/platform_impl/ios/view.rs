@@ -1048,7 +1048,15 @@ impl WinitView {
                     scale_factor as f64,
                 )
             };
-            signpost::mark_with(|| format!("touch {phase:?} {touch_id}"));
+            signpost::mark_with(|| {
+                // How long ago UIKit sampled the touch.
+                let age = super::display_link::media_time() - touch.timestamp();
+                format!(
+                    "touch {phase:?} {touch_id} y={:.2} age={:.0}",
+                    logical_location.y,
+                    age * 1e6
+                )
+            });
             touch_events.push(EventWrapper::StaticEvent(Event::WindowEvent {
                 window_id: RootWindowId(window.id()),
                 event: WindowEvent::Touch(Touch {
