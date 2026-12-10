@@ -116,6 +116,15 @@ pub trait WindowExtAndroid {
     ///
     /// [`WindowEvent::Resized`]: crate::event::WindowEvent::Resized
     fn safe_area(&self) -> Insets;
+
+    /// Tells winit that the app just queued a frame for the display, from whatever thread
+    /// presents it: call it right after the present call returns, as with a renderer that
+    /// presents on its own thread after [`WindowEvent::RedrawRequested`] ends. Before API 33,
+    /// redraw pacing (`debug.winit.drawnow`, default) needs it to tell whether the frame of the
+    /// vsync after one drawn at once would reach the display with it. Cheap, and never blocks.
+    ///
+    /// [`WindowEvent::RedrawRequested`]: crate::event::WindowEvent::RedrawRequested
+    fn frame_queued(&self);
 }
 
 /// Distances from each edge of a window, in physical pixels.
@@ -138,6 +147,10 @@ impl WindowExtAndroid for Window {
 
     fn config(&self) -> ConfigurationRef {
         self.window.config()
+    }
+
+    fn frame_queued(&self) {
+        self.window.frame_queued()
     }
 }
 
