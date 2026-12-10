@@ -23,6 +23,7 @@ use objc2_foundation::{
 use objc2_ui_kit::{UIApplication, UICoordinateSpace, UIView, UIWindow};
 
 use super::display_link::DisplayLink;
+use super::signpost;
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalSize;
 use crate::event::{Event, InnerSizeWriter, StartCause, WindowEvent};
@@ -144,6 +145,22 @@ enum AppStateImpl {
         waiting_handler: EventLoopHandler,
     },
     Terminated,
+}
+
+impl AppStateImpl {
+    /// The state's name, for profiling marks.
+    fn name(&self) -> &'static str {
+        match self {
+            AppStateImpl::NotLaunched { .. } => "NotLaunched",
+            AppStateImpl::Launching { .. } => "Launching",
+            AppStateImpl::ProcessingEvents { .. } => "ProcessingEvents",
+            AppStateImpl::InUserCallback { .. } => "InUserCallback",
+            AppStateImpl::ProcessingRedraws { .. } => "ProcessingRedraws",
+            AppStateImpl::Waiting { .. } => "Waiting",
+            AppStateImpl::PollFinished { .. } => "PollFinished",
+            AppStateImpl::Terminated => "Terminated",
+        }
+    }
 }
 
 pub(crate) struct AppState {
@@ -460,7 +477,8 @@ pub(crate) fn request_vsync_redraw(mtm: MainThreadMarker, window: Retained<Winit
     if this.has_terminated() {
         return;
     }
-    let _ = this.vsync_redraws.insert(window);
+    let fresh = this.vsync_redraws.insert(window);
+    signpost::mark_with(|| format!("redraw asked fresh={fresh} state={}", this.state().name()));
     this.display_link.get_or_insert_with(|| DisplayLink::new(mtm)).set_paused(false);
 }
 
@@ -481,6 +499,10 @@ pub(crate) fn display_link_fired(mtm: MainThreadMarker, timestamp: f64) {
         link.tick(timestamp);
     }
     let windows = mem::take(&mut this.vsync_redraws);
+    signpost::mark_with(|| {
+        let state = this.state().name();
+        format!("vsync windows={} state={state}", windows.len())
+    });
     if windows.is_empty() {
         if let Some(link) = &this.display_link {
             link.idle();
