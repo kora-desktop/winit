@@ -1460,9 +1460,64 @@ mod tests {
         pacer.redraw_began(display.time(1) + MS);
         pacer.redraw_ended(display.time(1) + 2 * MS);
         assert_eq!(pacer.ask(DrawNow::Latch, display.time(1) + 3 * MS), Asked::Wait);
-        let waits = (2..2 + i64::from(LONGEST_WAIT)).take_while(|&v| on_vsync(v) == Vsync::Wait);
+        // Far past the cap, so a hold that never lets go counts above it.
+        let waits = (2..40).take_while(|&v| on_vsync(v) == Vsync::Wait);
         assert!(waits.count() <= usize::from(LONGEST_WAIT));
         assert!(!pacer.stranded());
+    }
+    /// A pacer with the estimate on and a renderer that tells, after the draw of vsync 0.
+    fn told_pacer() -> Pacer {
+        let pacer = Pacer::new();
+        pacer.estimate_latches();
+        pacer.presented(-1000 * MS);
+        pacer.request();
+        let slots = Some(LATE_LATCH_90.slots_off(0, ESTIMATED));
+        assert_eq!(pacer.on_vsync(slots, 0), Vsync::Draw);
+        pacer
+    }
+
+    /// The vsync after, with no slots (the estimate dropped): nothing to draw.
+    fn lose_slots(pacer: &Pacer) {
+        assert_eq!(pacer.on_vsync(None, HZ_90), Vsync::Rest);
+    }
+
+    /// Without slots a frame is drawn at once a margin after the last frame was queued, which may
+    /// be after its redraw ended.
+    #[test]
+    fn without_slots_a_frame_drawn_now_waits_for_the_last_frame_queued() {
+        let pacer = told_pacer();
+        pacer.redraw_began(0);
+        pacer.redraw_ended(MS);
+        pacer.presented(20 * MS);
+        lose_slots(&pacer);
+        // The redraw ended at 1 ms but the frame was queued at 20 ms: 25 ms is too soon.
+        assert_eq!(pacer.ask(DrawNow::Latch, 25 * MS), Asked::Wake);
+    }
+
+    /// A redraw that ends before the frame of the one before it was queued does not take back
+    /// when that frame was queued.
+    #[test]
+    fn a_redraw_ending_before_an_earlier_frame_was_queued_does_not_move_the_last_back() {
+        let pacer = told_pacer();
+        pacer.redraw_began(0);
+        pacer.redraw_ended(MS);
+        pacer.presented(20 * MS);
+        pacer.redraw_began(15 * MS);
+        pacer.redraw_ended(18 * MS);
+        lose_slots(&pacer);
+        assert_eq!(pacer.ask(DrawNow::Latch, 33 * MS), Asked::Wake);
+    }
+
+    /// Without slots the told queue time gives no latch to compare with: only the redraws' ends
+    /// and queue times, as without telling, decide.
+    #[test]
+    fn without_slots_the_told_queue_time_does_not_decide() {
+        let pacer = told_pacer();
+        pacer.redraw_began(0);
+        pacer.redraw_ended(MS);
+        pacer.presented(5 * MS);
+        lose_slots(&pacer);
+        assert_eq!(pacer.ask(DrawNow::Latch, 12 * MS), Asked::Wake);
     }
 
     /// Estimated latches may come up to [`ESTIMATED`] later than estimated: a redraw asked for
