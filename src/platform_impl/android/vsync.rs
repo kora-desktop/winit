@@ -7,13 +7,20 @@
 //! turns pacing off, for comparing.
 //!
 //! A redraw asked for while nothing is drawn (the first after a rest, such as the first move of a
-//! touch) runs at once instead of at the next vsync, which is up to a refresh away. It stands for
-//! the next vsync's frame: that vsync draws nothing and the frames after it are paced again, so
-//! the app still draws at most one frame per refresh. `setprop debug.winit.drawnow 0` waits for
-//! the vsync instead, and `2` also draws on the next vsync, for comparing: that is a second frame
-//! in one refresh, and where one frame takes well under a refresh (a 60 Hz display) both reach
-//! the buffer queue before the display takes one, and the frames of the drag then wait for a
-//! buffer.
+//! touch) runs at once instead of at the next vsync, which is up to a refresh away. Each vsync
+//! callback tells when the display takes the next frames from the queue (its latches, from the
+//! frame timeline, API 33), and no frame starts before the display took the frame drawn at once:
+//! a frame drawn sooner could reach it in the same refresh and wait a refresh in the queue, and
+//! so would every frame after it. A vsync that comes before that latch has its frame drawn at the
+//! latch, so no refresh goes without a frame either. Without the frame timeline, every redraw
+//! waits for its vsync.
+//!
+//! `setprop debug.winit.drawnow` picks the rule, for comparing: `0` waits for the vsync, `1`
+//! takes the frame drawn at once for the next vsync's (that vsync draws nothing, which leaves a
+//! refresh without a frame when the display took it sooner), `2` also draws on the next vsync
+//! (a second frame for one refresh when the display took it later), and `3`, the default, the
+//! rule above. `debug.winit.latchmargin` sets how long before a latch, in microseconds, a frame
+//! must be queued to count as taken by it.
 //!
 //! The same thread asks for the display's fastest refresh rate while a finger is down and for a
 //! while after, as many phones run an app at 60 Hz until it asks. It asks through the surface,
@@ -31,7 +38,7 @@ use ndk::native_window::NativeWindow;
 
 use super::{refresh_rate, SharedFlagSetter};
 use crate::platform_impl::android_fast::{Follow, Touched};
-use crate::platform_impl::android_pacer::{Pacer, Vsync};
+use crate::platform_impl::android_pacer::{Asked, DrawNow, Pacer, Slots, Vsync};
 
 macro_rules! debug {
     ($($arg:tt)*) => {
@@ -45,6 +52,11 @@ type PostFrameCallback64 = unsafe extern "C" fn(*mut c_void, Option<FrameCallbac
 type RegisterRefreshRateCallback =
     unsafe extern "C" fn(*mut c_void, Option<FrameCallback>, *mut c_void);
 type SetFrameRate = unsafe extern "C" fn(*mut c_void, f32, i8) -> i32;
+type VsyncCallback = unsafe extern "C" fn(*const c_void, *mut c_void);
+type PostVsyncCallback = unsafe extern "C" fn(*mut c_void, Option<VsyncCallback>, *mut c_void);
+type FrameData = unsafe extern "C" fn(*const c_void) -> i64;
+type FrameDataCount = unsafe extern "C" fn(*const c_void) -> usize;
+type FrameTimeline = unsafe extern "C" fn(*const c_void, usize) -> i64;
 
 /// `ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT`
 const COMPATIBILITY_DEFAULT: i8 = 0;
@@ -56,14 +68,56 @@ const LOOK_AGAIN: Duration = Duration::from_millis(150);
 pub(crate) static FAST_WHILE_TOUCHED: AtomicBool = AtomicBool::new(true);
 
 /// The choreographer and window functions, looked up at run time: `postFrameCallback64` needs
-/// API 29, the refresh rate callback and the window's frame rate API 30, and the app may run on
-/// older releases.
+/// API 29, the refresh rate callback and the window's frame rate API 30, the frame timeline
+/// API 33, and the app may run on older releases.
 #[derive(Clone, Copy)]
 struct Functions {
     get_instance: GetInstance,
     post_frame_callback: PostFrameCallback64,
     register_refresh_rate_callback: Option<RegisterRefreshRateCallback>,
     set_frame_rate: Option<SetFrameRate>,
+    timelines: Option<Timelines>,
+}
+
+/// `AChoreographer_postVsyncCallback` and the `AChoreographerFrameCallbackData` getters.
+#[derive(Clone, Copy)]
+struct Timelines {
+    post: PostVsyncCallback,
+    frame_time: FrameData,
+    count: FrameDataCount,
+    preferred: FrameDataCount,
+    presented: FrameTimeline,
+    deadline: FrameTimeline,
+}
+
+impl Timelines {
+    /// # Safety
+    ///
+    /// `symbol` looks up the symbols of `libandroid.so`.
+    unsafe fn load(symbol: impl Fn(&CStr) -> Option<*mut c_void>) -> Option<Self> {
+        unsafe {
+            Some(Self {
+                post: std::mem::transmute::<*mut c_void, PostVsyncCallback>(symbol(
+                    c"AChoreographer_postVsyncCallback",
+                )?),
+                frame_time: std::mem::transmute::<*mut c_void, FrameData>(symbol(
+                    c"AChoreographerFrameCallbackData_getFrameTimeNanos",
+                )?),
+                count: std::mem::transmute::<*mut c_void, FrameDataCount>(symbol(
+                    c"AChoreographerFrameCallbackData_getFrameTimelinesLength",
+                )?),
+                preferred: std::mem::transmute::<*mut c_void, FrameDataCount>(symbol(
+                    c"AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex",
+                )?),
+                presented: std::mem::transmute::<*mut c_void, FrameTimeline>(symbol(
+                    c"AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos",
+                )?),
+                deadline: std::mem::transmute::<*mut c_void, FrameTimeline>(symbol(
+                    c"AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos",
+                )?),
+            })
+        }
+    }
 }
 
 impl Functions {
@@ -92,6 +146,7 @@ impl Functions {
                 }),
                 set_frame_rate: symbol(c"ANativeWindow_setFrameRate")
                     .map(|symbol| std::mem::transmute::<*mut c_void, SetFrameRate>(symbol)),
+                timelines: Timelines::load(&symbol),
             })
         }
     }
@@ -110,17 +165,6 @@ struct Shared {
     touched: Mutex<Touched>,
     surface: Mutex<Surface>,
     app: AndroidApp,
-}
-
-/// When the first redraw after a rest runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DrawNow {
-    /// At the next vsync.
-    Off,
-    /// At once, in place of the next vsync's frame.
-    Ahead,
-    /// At once, and the next vsync may draw again.
-    Extra,
 }
 
 /// The surface the app draws to, and the frame rate it asks for.
@@ -156,14 +200,24 @@ impl VsyncHandle {
         }
         let draw_now = match system_property(c"debug.winit.drawnow").as_deref() {
             Some("0") => DrawNow::Off,
+            Some("1") => DrawNow::Ahead,
             Some("2") => DrawNow::Extra,
-            _ => DrawNow::Ahead,
+            _ => DrawNow::Latch,
         };
-        if draw_now != DrawNow::Ahead {
+        if draw_now != DrawNow::Latch {
             debug!("the first redraw after a rest: {draw_now:?} (debug.winit.drawnow)");
+        } else if functions.timelines.is_none() {
+            debug!("no frame timeline: the first redraw after a rest waits for its vsync");
+        }
+        let pacer = Pacer::new();
+        let margin =
+            system_property(c"debug.winit.latchmargin").and_then(|m| m.parse::<i64>().ok());
+        if let Some(margin) = margin {
+            debug!("a frame counts as taken by a latch {margin} us before it");
+            pacer.set_margin(margin * 1000);
         }
         let shared = Arc::new(Shared {
-            pacer: Pacer::new(),
+            pacer,
             draw_now,
             exit: AtomicBool::new(false),
             redraw,
@@ -185,23 +239,23 @@ impl VsyncHandle {
     }
 
     pub(crate) fn request(&self) {
-        if self.shared.draw_now == DrawNow::Off {
-            if self.shared.pacer.request() {
+        match self.shared.pacer.ask(self.shared.draw_now, monotonic_nanos()) {
+            Asked::DrawNow => {
+                // No vsync is behind this frame, so its lag is not logged.
+                self.shared.last_vsync.store(0, Ordering::Release);
+                self.shared.redraw.set();
+                self.shared.main.wake();
                 self.looper.wake();
-            }
-            return;
-        }
-        if self.shared.pacer.request_now(self.shared.draw_now == DrawNow::Ahead) {
-            // No vsync is behind this frame, so its lag is not logged.
-            self.shared.last_vsync.store(0, Ordering::Release);
-            self.shared.redraw.set();
-            self.shared.main.wake();
-            self.looper.wake();
+            },
+            Asked::Wake => self.looper.wake(),
+            Asked::Wait => {},
         }
     }
 
-    /// Notes that a redraw begins now, for the log of how long after their vsync redraws begin.
+    /// Notes that a redraw begins now, for the pacer and for the log of how long after their
+    /// vsync redraws begin.
     pub(crate) fn redraw_began(&self) {
+        self.shared.pacer.redraw_began();
         let vsync = self.shared.last_vsync.load(Ordering::Acquire);
         if vsync == 0 || !self.shared.pacer.running() {
             return;
@@ -210,6 +264,14 @@ impl VsyncHandle {
         let mut lags = self.shared.lags.lock().unwrap();
         if lags.len() < 10_000 {
             lags.push(lag.min(u32::MAX as i64) as u32);
+        }
+    }
+
+    /// Notes that a redraw ended now: the app presented its frame in it.
+    pub(crate) fn redraw_ended(&self) {
+        if self.shared.pacer.redraw_ended(monotonic_nanos()) {
+            // A vsync's frame waits for the latch of this one: the vsync thread draws it then.
+            self.looper.wake();
         }
     }
 
@@ -283,10 +345,17 @@ fn run(functions: Functions, shared: Arc<Shared>, sender: mpsc::SyncSender<Optio
 
     while !context.shared.exit.load(Ordering::Acquire) {
         context.post_if_running();
-        let polled = if context.ask_for_rate() {
-            looper.poll_once_timeout(LOOK_AGAIN)
-        } else {
-            looper.poll_once()
+        context.draw_at_latch();
+        let rate = context.ask_for_rate().then_some(LOOK_AGAIN);
+        let latch = context.shared.pacer.owed_at().map(|latch| {
+            // The looper counts whole milliseconds and drops the rest: round up, never early.
+            let left = (latch - monotonic_nanos()).max(0) as u64;
+            Duration::from_millis((left + 999_999) / 1_000_000)
+        });
+        let polled = match (rate, latch) {
+            (Some(rate), Some(latch)) => looper.poll_once_timeout(rate.min(latch)),
+            (None, Some(timeout)) | (Some(timeout), None) => looper.poll_once_timeout(timeout),
+            (None, None) => looper.poll_once(),
         };
         if polled.is_err() {
             break;
@@ -303,9 +372,50 @@ impl Context {
             self.posted.set(true);
             let data = self as *const Context as *mut c_void;
             unsafe {
-                (self.functions.post_frame_callback)(self.choreographer, Some(on_frame), data)
+                match self.functions.timelines {
+                    Some(timelines) => (timelines.post)(self.choreographer, Some(on_vsync), data),
+                    None => (self.functions.post_frame_callback)(
+                        self.choreographer,
+                        Some(on_frame),
+                        data,
+                    ),
+                }
             };
         }
+    }
+
+    /// Draws the frame a vsync owes once the latch it waits for passed.
+    fn draw_at_latch(&self) {
+        let now = monotonic_nanos();
+        if self.shared.pacer.on_latch(now) {
+            if let Some((first, vsyncs, redraws)) = self.run.get() {
+                self.run.set(Some((first, vsyncs, redraws + 1)));
+            }
+            // No vsync is behind this frame, so its lag is not logged.
+            self.shared.last_vsync.store(0, Ordering::Release);
+            self.shared.redraw.set();
+            self.shared.main.wake();
+        }
+    }
+
+    /// The slots a vsync callback tells, from its preferred frame timeline.
+    ///
+    /// # Safety
+    ///
+    /// `data` is the `AChoreographerFrameCallbackData` of a callback that runs.
+    unsafe fn slots(&self, timelines: &Timelines, data: *const c_void) -> Option<Slots> {
+        let (count, preferred) = unsafe { ((timelines.count)(data), (timelines.preferred)(data)) };
+        if preferred >= count {
+            return None;
+        }
+        let deadline = unsafe { (timelines.deadline)(data, preferred) };
+        let period = if count >= 2 {
+            let index = preferred.min(count - 2);
+            unsafe { (timelines.presented)(data, index + 1) - (timelines.presented)(data, index) }
+        } else {
+            self.period.get()
+        };
+        (period > 0).then_some(Slots { deadline, period })
     }
 
     /// Asks for the display's fastest rate, or stops asking. Returns whether it asks now.
@@ -356,13 +466,13 @@ impl Context {
         rate > 0.0
     }
 
-    fn vsync(&self, at: i64) {
+    fn vsync(&self, at: i64, slots: Option<Slots>) {
         self.posted.set(false);
         let mut follow = self.follow.get();
         follow.vsync(at);
         self.follow.set(follow);
         let (first, vsyncs, redraws) = self.run.get().unwrap_or((at, 0, 0));
-        match self.shared.pacer.on_vsync() {
+        match self.shared.pacer.on_vsync(slots, at) {
             Vsync::Draw => {
                 self.run.set(Some((first, vsyncs + 1, redraws + 1)));
                 self.last.set(at);
@@ -412,7 +522,15 @@ impl Context {
 
 unsafe extern "C" fn on_frame(frame_time_nanos: i64, data: *mut c_void) {
     let context = unsafe { &*(data as *const Context) };
-    context.vsync(frame_time_nanos);
+    context.vsync(frame_time_nanos, None);
+}
+
+unsafe extern "C" fn on_vsync(frame: *const c_void, data: *mut c_void) {
+    let context = unsafe { &*(data as *const Context) };
+    // Posted only with the frame timeline functions.
+    let Some(timelines) = context.functions.timelines else { return };
+    let (at, slots) = unsafe { ((timelines.frame_time)(frame), context.slots(&timelines, frame)) };
+    context.vsync(at, slots);
 }
 
 unsafe extern "C" fn on_refresh_rate(period_nanos: i64, data: *mut c_void) {

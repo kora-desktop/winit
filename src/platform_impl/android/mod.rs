@@ -405,6 +405,9 @@ impl<T: 'static> EventLoop<T> {
                     event: event::WindowEvent::RedrawRequested,
                 };
                 callback(event, self.window_target());
+                if let Some(vsync) = &self.vsync {
+                    vsync.redraw_ended();
+                }
             }
         }
 
