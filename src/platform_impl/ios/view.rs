@@ -11,13 +11,13 @@ use objc2_foundation::{
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions, UICoordinateSpace, UIEvent, UIForceTouchCapability,
     UIGestureRecognizer, UIGestureRecognizerDelegate, UIGestureRecognizerState, UIKeyInput,
-    UIKeyboardFrameEndUserInfoKey, UIKeyboardWillChangeFrameNotification,
+    UIKeyboardFrameEndUserInfoKey, UIKeyboardType, UIKeyboardWillChangeFrameNotification,
     UIKeyboardWillHideNotification, UIKeyboardWillShowNotification, UIPanGestureRecognizer,
     UIPasteboard, UIPinchGestureRecognizer, UIResponder, UIRotationGestureRecognizer,
-    UITapGestureRecognizer, UITextAutocorrectionType, UITextInput, UITextInputTraits,
-    UITextInteraction, UITextInteractionDelegate, UITextInteractionMode, UITextPosition,
-    UITextRange, UITextSelectionRect, UITextSpellCheckingType, UITouch, UITouchPhase, UITouchType,
-    UITraitEnvironment, UIView,
+    UITapGestureRecognizer, UITextAutocapitalizationType, UITextAutocorrectionType, UITextInput,
+    UITextInputTraits, UITextInteraction, UITextInteractionDelegate, UITextInteractionMode,
+    UITextPosition, UITextRange, UITextSelectionRect, UITextSpellCheckingType, UITouch,
+    UITouchPhase, UITouchType, UITraitEnvironment, UIView,
 };
 
 use super::app_state::{self, EventWrapper};
@@ -33,7 +33,7 @@ use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKeyCode, Physic
 use crate::platform_impl::ime_text::{Document, Field, ImeEdit, ImeText};
 use crate::platform_impl::platform::DEVICE_ID;
 use crate::platform_impl::KeyEventExtra;
-use crate::window::{WindowAttributes, WindowId as RootWindowId};
+use crate::window::{ImePurpose, WindowAttributes, WindowId as RootWindowId};
 
 pub struct WinitViewState {
     pinch_gesture_recognizer: RefCell<Option<Retained<UIPinchGestureRecognizer>>>,
@@ -61,6 +61,8 @@ pub struct WinitViewState {
     // The soft keyboard's frame in screen space while it is shown.
     keyboard_frame: Cell<Option<CGRect>>,
     keyboard_observers: RefCell<Option<Observers>>,
+    /// What the field takes, which picks the keyboard.
+    ime_purpose: Cell<ImePurpose>,
 }
 
 /// Logs what the keyboard asks of the text input, to see how it edits the text.
@@ -445,12 +447,48 @@ declare_class!(
         // Without these UIKit offers corrections in the bar but never applies one on space.
         #[method(autocorrectionType)]
         fn autocorrection_type(&self) -> UITextAutocorrectionType {
-            UITextAutocorrectionType::Yes
+            if self.ivars().ime_purpose.get() == ImePurpose::Normal {
+                UITextAutocorrectionType::Yes
+            } else {
+                UITextAutocorrectionType::No
+            }
         }
 
         #[method(spellCheckingType)]
         fn spell_checking_type(&self) -> UITextSpellCheckingType {
-            UITextSpellCheckingType::Yes
+            if self.ivars().ime_purpose.get() == ImePurpose::Normal {
+                UITextSpellCheckingType::Yes
+            } else {
+                UITextSpellCheckingType::No
+            }
+        }
+
+        #[method(autocapitalizationType)]
+        fn autocapitalization_type(&self) -> UITextAutocapitalizationType {
+            if self.ivars().ime_purpose.get() == ImePurpose::Normal {
+                UITextAutocapitalizationType::Sentences
+            } else {
+                UITextAutocapitalizationType::None
+            }
+        }
+
+        #[method(keyboardType)]
+        fn keyboard_type(&self) -> UIKeyboardType {
+            match self.ivars().ime_purpose.get() {
+                ImePurpose::Email => UIKeyboardType::EmailAddress,
+                ImePurpose::Url => UIKeyboardType::URL,
+                // The decimal pad has no minus sign.
+                ImePurpose::Number => UIKeyboardType::NumbersAndPunctuation,
+                ImePurpose::Digits => UIKeyboardType::NumberPad,
+                ImePurpose::Phone => UIKeyboardType::PhonePad,
+                ImePurpose::Terminal => UIKeyboardType::ASCIICapable,
+                _ => UIKeyboardType::Default,
+            }
+        }
+
+        #[method(isSecureTextEntry)]
+        fn is_secure_text_entry(&self) -> bool {
+            self.ivars().ime_purpose.get() == ImePurpose::Password
         }
     }
 
@@ -855,6 +893,7 @@ impl WinitView {
             text_interaction: RefCell::new(None),
 
             keyboard_frame: Cell::new(None),
+            ime_purpose: Cell::new(ImePurpose::Normal),
             keyboard_observers: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send_id![super(this), initWithFrame: frame] };
@@ -1094,6 +1133,16 @@ impl WinitView {
                 let _: () = msg_send![&delegate, selectionDidChange: self];
                 self.ivars().announcing.set(false);
             }
+        }
+    }
+
+    /// Picks the keyboard for what the field takes. UIKit reads the traits when the view
+    /// becomes first responder, so a shown keyboard is reloaded.
+    pub(crate) fn set_ime_purpose(&self, purpose: ImePurpose) {
+        if self.ivars().ime_purpose.replace(purpose) != purpose
+            && unsafe { self.isFirstResponder() }
+        {
+            unsafe { self.reloadInputViews() };
         }
     }
 
