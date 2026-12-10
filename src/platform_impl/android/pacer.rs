@@ -15,7 +15,8 @@ pub(crate) enum DrawNow {
     Extra,
     /// At once, once the display took the frame before it; the next vsync draws nothing only
     /// when its frame would reach the display with the frame drawn now (see
-    /// [`Pacer::on_vsync`]). The vsyncs after it draw as under [`DrawNow::Off`].
+    /// [`Pacer::on_vsync`]), or, with latches estimated, only while the frame drawn now is still
+    /// drawn. The vsyncs after it draw as under [`DrawNow::Off`].
     Latch,
 }
 
@@ -81,6 +82,24 @@ pub(crate) fn near_period(period: i64, gap: i64) -> bool {
     period.abs_diff(gap) <= period as u64 / 8
 }
 
+/// The gaps between vsync callbacks, against the period of a latch estimate.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Gaps {
+    /// The last gap was off the period.
+    off: bool,
+}
+
+impl Gaps {
+    /// Whether the estimate no longer fits the vsyncs: two gaps in a row off its period. One
+    /// late callback makes a single gap of whole periods; a refresh rate switch makes them all.
+    pub(crate) fn switched(&mut self, period: i64, gap: i64) -> bool {
+        let off = !near_period(period, gap);
+        let switched = off && self.off;
+        self.off = off && !switched;
+        switched
+    }
+}
+
 /// How long before a latch a frame must be queued to count as taken by it: the GPU still works
 /// on the frame after the redraw ends.
 pub(crate) const MARGIN: i64 = 2_000_000;
@@ -124,6 +143,8 @@ struct Frames {
     cost: i64,
     /// The last frame drawn off a vsync, until the vsync after it decided whether to draw.
     lead: Lead,
+    /// The latches are estimated, or not known at all, because the system tells none.
+    estimated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,11 +169,13 @@ impl Frames {
     }
 
     /// Whether a frame drawn at `time`, while nothing is drawn, comes after the display took the
-    /// last frame.
+    /// last frame. Estimated latches may come later than estimated.
     fn may_draw_now(&self, time: i64) -> bool {
-        self.slots.is_some()
-            && self.began.is_none()
-            && self.ended.map_or(true, |ended| time >= self.latch_after(ended + self.margin))
+        let spread = self.slots.map_or(ESTIMATED, |slots| slots.spread);
+        self.began.is_none()
+            && self
+                .ended
+                .map_or(true, |ended| time >= self.latch_after(ended + self.margin + spread))
     }
 
     /// Whether a frame begun at `time` may reach the display at the latch of the frame queued at
@@ -172,6 +195,7 @@ impl Frames {
     fn vsync(&mut self, slots: Option<Slots>) {
         let slots = slots.filter(|slots| slots.period > 0);
         if let Some(slots) = slots {
+            self.estimated |= slots.spread > 0;
             let before = self.slots.map_or(slots.period, |before| before.period);
             self.steady = near_period(slots.period, before);
             self.longest = before.max(slots.period);
@@ -194,6 +218,14 @@ impl Frames {
             Lead::Drawing(vsyncs) => {
                 self.lead = Lead::Drawing(vsyncs + 1);
                 true
+            },
+            // Estimated latches tell when the display takes frames, but not when the app queues
+            // its frame: a renderer may queue it well after the redraw ends (on another thread),
+            // and a frame begun now then comes a latch after the frame drawn at once, not with
+            // it. Holding back here would leave that refresh without a new frame.
+            Lead::Queued(_) if self.estimated => {
+                self.lead = Lead::None;
+                false
             },
             Lead::Queued(queued) => {
                 self.lead = Lead::None;
@@ -235,6 +267,7 @@ impl Pacer {
                 ended: None,
                 cost: 0,
                 lead: Lead::None,
+                estimated: false,
             }),
         }
     }
@@ -242,6 +275,11 @@ impl Pacer {
     /// Replaces [`MARGIN`], for comparing.
     pub(crate) fn set_margin(&self, margin: i64) {
         self.frames.lock().unwrap().margin = margin;
+    }
+
+    /// Tells that the system tells no latches: the vsync thread estimates them, or cannot.
+    pub(crate) fn estimate_latches(&self) {
+        self.frames.lock().unwrap().estimated = true;
     }
 
     /// Asks for a redraw at `time`.
@@ -259,9 +297,10 @@ impl Pacer {
 
     fn ask_after_the_latch(&self, time: i64) -> Asked {
         let mut frames = self.frames.lock().unwrap();
-        if frames.slots.is_none() {
+        if frames.slots.is_none() && !frames.estimated {
             // Not knowing the latches, take the frame drawn at once for the next vsync's: a hold
-            // at worst, which is better than waiting for the vsync.
+            // at worst, which is better than waiting for the vsync. Where latches are estimated,
+            // the next vsync holds only while the frame drawn now is drawn, which needs none.
             drop(frames);
             return if self.request_now(true) { Asked::DrawNow } else { Asked::Wait };
         }
@@ -328,7 +367,8 @@ impl Pacer {
     }
 
     /// Called at the vsync at `time`, on the vsync thread only. `slots` is `None` where the
-    /// system does not tell them; [`DrawNow::Latch`] then draws nothing at once.
+    /// system does not tell them and they are not estimated; [`DrawNow::Latch`] then acts as
+    /// [`DrawNow::Ahead`], unless [`Pacer::estimate_latches`] was called.
     ///
     /// Under that rule the vsync after a frame drawn off a vsync draws nothing when its frame
     /// would reach the display at that frame's latch: the two would share a refresh, after which
@@ -736,7 +776,20 @@ mod tests {
         known: Option<i64>,
         gpu: i64,
     ) -> Vec<i64> {
-        let pacer = Pacer::new();
+        touch_on(Pacer::new(), rule, display, at, cost, source, known, gpu)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn touch_on(
+        pacer: Pacer,
+        rule: DrawNow,
+        display: Display,
+        at: i64,
+        cost: i64,
+        source: Source,
+        known: Option<i64>,
+        gpu: i64,
+    ) -> Vec<i64> {
         let mut main = Main {
             pacer: &pacer,
             rule,
@@ -976,47 +1029,125 @@ mod tests {
         }
     }
 
-    /// Latches estimated from the display's vsync offsets, before the frame timeline, and off
-    /// by up to [`ESTIMATED`]: no frame waits a refresh in the queue, and a refresh goes without
-    /// a new frame in fewer touches than when the frame drawn at once always stands for the next
-    /// vsync's.
+    /// Latches estimated from the display's vsync offsets, before the frame timeline, or none:
+    /// the vsync after a frame drawn at once draws nothing while that frame is drawn, as when it
+    /// stands for that vsync's, and otherwise draws, as when a second frame may follow it. (A
+    /// finger's moves can differ later: a move after a rest waits for the last frame's latch.)
     #[test]
-    fn latches_estimated_a_little_off_queue_no_deeper() {
-        let (mut holds, mut ahead_holds) = (0, 0);
+    fn estimated_latches_hold_a_vsync_only_while_the_frame_drawn_at_once_is_drawn() {
         for display in DISPLAYS {
-            for off in [-MS, MS, ESTIMATED] {
+            for known in [Some(-MS), Some(MS), Some(ESTIMATED), None] {
                 for at in across_a_refresh(display, 20) {
                     for cost in [2 * MS, 5 * MS] {
-                        for source in [Source::Frames, Source::Moves(4 * MS)] {
-                            let known = Some(off);
-                            let queued =
-                                touch_with(DrawNow::Latch, display, at, cost, source, known);
-                            let shown = display.shown(&queued);
-                            let case =
-                                format!("{display:?} off {off}, cost {cost}, at {at}: {shown:?}");
-                            assert!(!display.queues_deeper(&queued), "a frame waits: {case}");
-                            holds += usize::from(!a_frame_in_every_refresh(&shown));
-                            let ahead =
-                                touch_with(DrawNow::Ahead, display, at, cost, source, known);
-                            ahead_holds +=
-                                usize::from(!a_frame_in_every_refresh(&display.shown(&ahead)));
-                            let extra =
-                                touch_with(DrawNow::Extra, display, at, cost, source, known);
-                            assert_eq!(shown[0], display.shown(&extra)[0], "drawn at once: {case}");
+                        for source in [Source::Frames] {
+                            let pacer = Pacer::new();
+                            pacer.estimate_latches();
+                            let queued = touch_on(
+                                pacer,
+                                DrawNow::Latch,
+                                display,
+                                at,
+                                cost,
+                                source,
+                                known,
+                                0,
+                            );
+                            let drawing = display.time(0) + at + cost > display.time(1);
+                            let rule = if drawing { DrawNow::Ahead } else { DrawNow::Extra };
+                            let like = touch_with(rule, display, at, cost, source, known);
+                            assert_eq!(queued, like, "{display:?} {known:?}, cost {cost}, at {at}");
                         }
                     }
                 }
             }
         }
-        assert!(holds * 4 < ahead_holds * 3, "{holds} holds, {ahead_holds} drawn ahead");
+    }
+
+    /// A display that takes frames 17.2 ms before the vsync it shows them at, and so 6.1 ms after
+    /// each 90 Hz frame time, as a 90 Hz Android 12 phone told by its vsync offsets.
+    const LATE_LATCH_90: Display = Display::steady(HZ_90, HZ_90 + 6_111_111);
+    const LATE_LATCH_60: Display = Display::steady(HZ_60, HZ_60 + 555_556);
+
+    /// A renderer that queues each frame on its own thread, 5 to 8.5 ms after the redraw ends, as
+    /// on that phone, so a frame begun at a vsync misses the latch 6.1 ms after it: with estimated
+    /// latches, a frame drawn at once and ended before the next vsync leaves no refresh without a
+    /// new frame, and one in time for that latch queues no deeper. A renderer that queues its
+    /// frames sooner than that latch would queue them deeper instead.
+    #[test]
+    fn estimated_latches_leave_no_refresh_without_a_frame_when_frames_queue_late() {
+        let (mut holds, mut ahead_holds) = (0, 0);
+        for display in [LATE_LATCH_90, LATE_LATCH_60] {
+            for lag in [5 * MS, 6 * MS, 8 * MS + MS / 2] {
+                for cost in [2 * MS, 3 * MS, 5 * MS] {
+                    for (at, source) in across_a_refresh(display, 40)
+                        .flat_map(|at| [(at, Source::Frames), (at, Source::Moves(4 * MS))])
+                    {
+                        let known = Some(ESTIMATED);
+                        let queued =
+                            touch_late(DrawNow::Latch, display, at, cost, source, known, lag);
+                        let shown = display.shown(&queued);
+                        let case =
+                            format!("{display:?} lag {lag}, cost {cost}, at {at}: {shown:?}");
+                        let ended = display.time(0) + at + cost < display.time(1);
+                        // A move just after the next vsync waits for the one after, whatever the
+                        // rule.
+                        if ended && source == Source::Frames {
+                            assert!(a_frame_in_every_refresh(&shown), "a hold: {case}");
+                        }
+                        if ended && display.slot(queued[0]) == 0 {
+                            assert!(!display.queues_deeper(&queued), "a frame waits: {case}");
+                        }
+                        holds += usize::from(!a_frame_in_every_refresh(&shown));
+                        let ahead =
+                            touch_late(DrawNow::Ahead, display, at, cost, source, known, lag);
+                        ahead_holds +=
+                            usize::from(!a_frame_in_every_refresh(&display.shown(&ahead)));
+                    }
+                }
+            }
+        }
+        assert!(holds * 4 < ahead_holds, "{holds} holds, {ahead_holds} drawn ahead");
+    }
+
+    /// Estimated latches may come up to [`ESTIMATED`] later than estimated: a redraw asked for
+    /// while the last frame may not be taken yet waits for its vsync.
+    #[test]
+    fn with_estimated_latches_a_redraw_waits_while_the_last_frame_may_not_be_taken() {
+        for (spread, asked) in [(0, Asked::DrawNow), (ESTIMATED, Asked::Wake)] {
+            let pacer = Pacer::new();
+            let slots = |vsync: i64| Slots { deadline: vsync + 10 * MS, period: HZ_90, spread };
+            assert!(pacer.request());
+            assert_eq!(pacer.on_vsync(Some(slots(0)), 0), Vsync::Draw);
+            pacer.redraw_began(MS);
+            // Queued 3 ms before the latch at 10 ms: in time, give or take the estimate's spread.
+            pacer.redraw_ended(7 * MS);
+            assert_eq!(pacer.on_vsync(Some(slots(HZ_90)), HZ_90), Vsync::Rest);
+            assert_eq!(pacer.ask(DrawNow::Latch, 15 * MS), asked, "spread {spread}");
+        }
+    }
+
+    /// One late callback leaves a gap of two periods, which keeps the estimate; a refresh rate
+    /// switch leaves every gap off the period, which drops it.
+    #[test]
+    fn only_two_gaps_in_a_row_off_the_period_drop_the_estimate() {
+        let mut gaps = Gaps::default();
+        assert!(!gaps.switched(HZ_90, HZ_90));
+        assert!(!gaps.switched(HZ_90, 2 * HZ_90), "one late callback");
+        assert!(!gaps.switched(HZ_90, HZ_90));
+        assert!(!gaps.switched(HZ_90, HZ_60));
+        assert!(gaps.switched(HZ_90, HZ_60), "switched to 60 Hz");
+        assert!(!gaps.switched(HZ_90, HZ_60), "dropped once, then read again");
+        let mut gaps = Gaps::default();
+        assert!(!gaps.switched(HZ_60, HZ_90 + MS / 2));
+        assert!(gaps.switched(HZ_60, HZ_90 - MS / 2), "switched to 90 Hz");
     }
 
     /// The GPU finishes each frame a while after its redraw ends, which the pacer does not know:
-    /// within the margin, no frame waits a refresh in the queue, with latches told or estimated.
+    /// within the margin, no frame waits a refresh in the queue, with latches told.
     #[test]
     fn frames_the_gpu_finishes_late_queue_no_deeper() {
         for display in DISPLAYS {
-            for known in [Some(0), Some(-MS), Some(ESTIMATED)] {
+            for known in [Some(0)] {
                 for at in across_a_refresh(display, 20) {
                     for cost in [2 * MS, 5 * MS] {
                         for source in [Source::Frames, Source::Moves(4 * MS)] {
@@ -1048,6 +1179,9 @@ mod tests {
             (120.0, MS / 2, -MS, period(120.0) - 3 * MS / 2),
             (120.0, 0, 0, period(120.0)),
             (60.0, -2 * MS, 4 * MS, 6 * MS),
+            // An Android 12 phone with fixed work durations (app 17.2 ms, compositor 15.1 ms).
+            (90.0, MS, 7_111_111, 6_111_111),
+            (60.0, MS, 1_555_556, 555_556),
         ];
         for (rate, app, compositor, latch) in phones {
             let deadline = period(rate) - compositor + MS;
