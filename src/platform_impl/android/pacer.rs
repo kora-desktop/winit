@@ -218,6 +218,12 @@ impl Pacer {
 
     fn ask_after_the_latch(&self, time: i64) -> Asked {
         let mut frames = self.frames.lock().unwrap();
+        if frames.slots.is_none() {
+            // Not knowing the latches, take the frame drawn at once for the next vsync's: a hold
+            // at worst, which is better than waiting for the vsync.
+            drop(frames);
+            return if self.request_now(true) { Asked::DrawNow } else { Asked::Wait };
+        }
         self.requested.store(true, Ordering::SeqCst);
         let rested = !self.running.swap(true, Ordering::SeqCst);
         // While the callbacks run, a frame is drawn at once only for a vsync that owes one.
@@ -568,7 +574,12 @@ mod tests {
         }
 
         fn slots(&self, vsync: i64) -> Slots {
-            Slots { deadline: self.deadline(vsync), period: self.rate(vsync).period }
+            self.slots_off(vsync, 0)
+        }
+
+        /// The slots, with latches `off` later than the display's.
+        fn slots_off(&self, vsync: i64, off: i64) -> Slots {
+            Slots { deadline: self.deadline(vsync) + off, period: self.rate(vsync).period }
         }
 
         /// The latch a frame queued at `time` is in time for, by the vsync it is due for.
@@ -619,7 +630,9 @@ mod tests {
         pacer: &'a Pacer,
         rule: DrawNow,
         display: Display,
-        timelines: bool,
+        /// How much later than the display's the latches the vsyncs tell are, or `None` when
+        /// they tell none.
+        known: Option<i64>,
         cost: i64,
         animates: bool,
         flag: bool,
@@ -691,7 +704,7 @@ mod tests {
             self.run_to(time);
             // The callbacks come only while they run.
             if self.pacer.running() {
-                let slots = self.timelines.then(|| self.display.slots(vsync));
+                let slots = self.known.map(|off| self.display.slots_off(vsync, off));
                 if self.pacer.on_vsync(slots, time) == Vsync::Draw {
                     self.flag = true;
                 }
@@ -703,7 +716,7 @@ mod tests {
     /// A touch after a rest: the first redraw is asked for `at` after vsync 0, and `source` asks
     /// for more until vsync 12. Returns when each frame was queued.
     fn touch(rule: DrawNow, display: Display, at: i64, cost: i64, source: Source) -> Vec<i64> {
-        touch_with(rule, display, at, cost, source, true)
+        touch_with(rule, display, at, cost, source, Some(0))
     }
 
     fn touch_with(
@@ -712,14 +725,14 @@ mod tests {
         at: i64,
         cost: i64,
         source: Source,
-        timelines: bool,
+        known: Option<i64>,
     ) -> Vec<i64> {
         let pacer = Pacer::new();
         let mut main = Main {
             pacer: &pacer,
             rule,
             display,
-            timelines,
+            known,
             cost,
             animates: false,
             flag: false,
@@ -901,12 +914,47 @@ mod tests {
     }
 
     #[test]
-    fn without_slots_the_first_redraw_waits_for_its_vsync() {
+    fn without_slots_the_frame_drawn_now_stands_for_the_next_vsync() {
         for display in DISPLAYS {
             for at in across_a_refresh(display, 10) {
-                let latch = touch_with(DrawNow::Latch, display, at, 2 * MS, Source::Frames, false);
-                let off = touch_with(DrawNow::Off, display, at, 2 * MS, Source::Frames, false);
-                assert_eq!(latch, off);
+                for source in [Source::Frames, Source::Moves(4 * MS)] {
+                    let latch = touch_with(DrawNow::Latch, display, at, 2 * MS, source, None);
+                    let ahead = touch_with(DrawNow::Ahead, display, at, 2 * MS, source, None);
+                    assert_eq!(latch, ahead);
+                    let off = touch_with(DrawNow::Off, display, at, 2 * MS, source, None);
+                    assert!(display.shown(&latch)[0] <= display.shown(&off)[0]);
+                }
+            }
+        }
+    }
+
+    /// Latches estimated from the display's vsync offsets, before the frame timeline: off by
+    /// less than a frame takes to draw, no frame waits a refresh in the queue, and a refresh goes
+    /// without one only when the first frame is about that close to a latch.
+    #[test]
+    fn latches_estimated_a_little_off_queue_no_deeper() {
+        for display in DISPLAYS {
+            for off in [-MS, MS, 3 * MS / 2] {
+                for at in across_a_refresh(display, 20) {
+                    for cost in [2 * MS, 5 * MS] {
+                        for source in [Source::Frames, Source::Moves(4 * MS)] {
+                            let known = Some(off);
+                            let queued =
+                                touch_with(DrawNow::Latch, display, at, cost, source, known);
+                            let shown = display.shown(&queued);
+                            let case =
+                                format!("{display:?} off {off}, cost {cost}, at {at}: {shown:?}");
+                            assert!(!display.queues_deeper(&queued), "a frame waits: {case}");
+                            let near = display.slot(queued[0] - off.abs());
+                            if near == display.slot(queued[0] + MARGIN + off.abs()) {
+                                assert!(a_frame_in_every_refresh(&shown), "a hold: {case}");
+                            }
+                            let extra =
+                                touch_with(DrawNow::Extra, display, at, cost, source, known);
+                            assert_eq!(shown[0], display.shown(&extra)[0], "drawn at once: {case}");
+                        }
+                    }
+                }
             }
         }
     }

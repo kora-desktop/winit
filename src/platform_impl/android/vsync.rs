@@ -12,8 +12,9 @@
 //! frame timeline, API 33), and no frame starts before the display took the frame drawn at once:
 //! a frame drawn sooner could reach it in the same refresh and wait a refresh in the queue, and
 //! so would every frame after it. A vsync that comes before that latch has its frame drawn at the
-//! latch, so no refresh goes without a frame either. Without the frame timeline, every redraw
-//! waits for its vsync.
+//! latch, so no refresh goes without a frame either. Before API 33 the latches are estimated from
+//! the display's vsync offsets, as Android's frame pacing library does; where those cannot be
+//! read, the frame drawn at once stands for the next vsync's, as with `1` below.
 //!
 //! `setprop debug.winit.drawnow` picks the rule, for comparing: `0` waits for the vsync, `1`
 //! takes the frame drawn at once for the next vsync's (that vsync draws nothing, which leaves a
@@ -33,6 +34,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use android_activity::{AndroidApp, AndroidAppWaker};
+use jni::objects::JObject;
+use jni::{jni_sig, jni_str, JavaVM};
 use ndk::looper::{ForeignLooper, ThreadLooper};
 use ndk::native_window::NativeWindow;
 
@@ -207,7 +210,7 @@ impl VsyncHandle {
         if draw_now != DrawNow::Latch {
             debug!("the first redraw after a rest: {draw_now:?} (debug.winit.drawnow)");
         } else if functions.timelines.is_none() {
-            debug!("no frame timeline: the first redraw after a rest waits for its vsync");
+            debug!("no frame timeline: latches estimated from the display's vsync offsets");
         }
         let pacer = Pacer::new();
         let margin =
@@ -316,6 +319,11 @@ struct Context {
     asked: Cell<i64>,
     /// The rate the window prefers.
     preferred: Cell<f32>,
+    /// Without the frame timeline, when latches come after a frame time, and their period.
+    estimate: Cell<Option<Slots>>,
+    /// When to read the vsync offsets again, and how many more times, while the display has not
+    /// told its new mode.
+    reread: Cell<Option<(i64, u8)>>,
 }
 
 fn run(functions: Functions, shared: Arc<Shared>, sender: mpsc::SyncSender<Option<ForeignLooper>>) {
@@ -336,15 +344,19 @@ fn run(functions: Functions, shared: Arc<Shared>, sender: mpsc::SyncSender<Optio
         follow: Cell::new(Follow::default()),
         asked: Cell::new(0),
         preferred: Cell::new(0.0),
+        estimate: Cell::new(None),
+        reread: Cell::new(None),
     });
     let data = &*context as *const Context as *mut c_void;
     if let Some(register) = functions.register_refresh_rate_callback {
         unsafe { register(choreographer, Some(on_refresh_rate), data) };
     }
     let _ = sender.send(Some(looper.as_foreign().clone()));
+    context.estimate_latches();
 
     while !context.shared.exit.load(Ordering::Acquire) {
         context.post_if_running();
+        context.estimate_again();
         context.draw_at_latch();
         let rate = context.ask_for_rate().then_some(LOOK_AGAIN);
         let latch = context.shared.pacer.owed_at().map(|latch| {
@@ -516,13 +528,110 @@ impl Context {
                 period as f64 / 1e6,
                 1e9 / period as f64
             );
+            self.reread.set(None);
+            self.estimate_latches();
         }
+    }
+
+    fn estimate_again(&self) {
+        if let Some((at, _)) = self.reread.get() {
+            if monotonic_nanos() >= at {
+                self.estimate_latches();
+            }
+        }
+    }
+
+    /// Reads the display's vsync offsets again, without the frame timeline.
+    fn estimate_latches(&self) {
+        if self.functions.timelines.is_some() || self.shared.draw_now != DrawNow::Latch {
+            return;
+        }
+        let read = latches(&self.shared.app);
+        let period = self.period.get();
+        let estimate =
+            read.filter(|latches| period == 0 || (latches.period - period).abs() <= period / 8);
+        // The display may not have told its new mode yet: read again in a while, a few times.
+        self.reread.set(match (read, estimate, self.reread.get()) {
+            (Some(_), None, None) => Some((monotonic_nanos() + REREAD, 10)),
+            (Some(_), None, Some((_, left @ 1..))) => Some((monotonic_nanos() + REREAD, left - 1)),
+            _ => None,
+        });
+        match estimate {
+            Some(Slots { deadline, period }) => debug!(
+                "latches {:.2} ms after each frame time, every {:.2} ms",
+                deadline as f64 / 1e6,
+                period as f64 / 1e6
+            ),
+            None => debug!("no latch estimate: a frame drawn at once stands for the next vsync's"),
+        }
+        self.estimate.set(estimate);
     }
 }
 
 unsafe extern "C" fn on_frame(frame_time_nanos: i64, data: *mut c_void) {
     let context = unsafe { &*(data as *const Context) };
-    context.vsync(frame_time_nanos, None);
+    let slots = context.estimate.get().map(|latches| Slots {
+        deadline: frame_time_nanos + latches.deadline,
+        period: latches.period,
+    });
+    context.vsync(frame_time_nanos, slots);
+}
+
+/// How long to wait before reading the display's vsync offsets again.
+const REREAD: i64 = 100_000_000;
+
+/// When the display latches frames, as the frame pacing library reads it: the compositor wakes
+/// `period - presentation deadline + 1 ms` after the display's vsync, and apps
+/// `app vsync offset` after it. Returns the time from a frame time to a latch, and the period.
+fn latches(app: &AndroidApp) -> Option<Slots> {
+    // SAFETY: android-activity keeps the VM alive while `app` exists.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity = app.activity_as_ptr() as jni::sys::jobject;
+    let (offset, deadline, rate) = vm
+        .attach_current_thread(|env| -> jni::errors::Result<(i64, i64, f32)> {
+            // SAFETY: a global reference android-activity owns and keeps alive with `app`.
+            let activity = unsafe { env.as_cast_raw::<JObject<'_>>(&activity)? };
+            let manager = env
+                .call_method(
+                    &activity,
+                    jni_str!("getWindowManager"),
+                    jni_sig!("()Landroid/view/WindowManager;"),
+                    &[],
+                )?
+                .l()?;
+            let display = env
+                .call_method(
+                    &manager,
+                    jni_str!("getDefaultDisplay"),
+                    jni_sig!("()Landroid/view/Display;"),
+                    &[],
+                )?
+                .l()?;
+            let offset = env
+                .call_method(&display, jni_str!("getAppVsyncOffsetNanos"), jni_sig!("()J"), &[])?
+                .j()?;
+            let deadline = env
+                .call_method(
+                    &display,
+                    jni_str!("getPresentationDeadlineNanos"),
+                    jni_sig!("()J"),
+                    &[],
+                )?
+                .j()?;
+            let rate =
+                env.call_method(&display, jni_str!("getRefreshRate"), jni_sig!("()F"), &[])?.f()?;
+            Ok((offset, deadline, rate))
+        })
+        .ok()?;
+    if !(1.0..=1000.0).contains(&rate) {
+        return None;
+    }
+    let period = (1e9 / rate as f64) as i64;
+    if deadline <= 0 || deadline > 2 * period || offset.abs() >= period {
+        return None;
+    }
+    let after = (period - deadline + 1_000_000 - offset).rem_euclid(period);
+    Some(Slots { deadline: if after == 0 { period } else { after }, period })
 }
 
 unsafe extern "C" fn on_vsync(frame: *const c_void, data: *mut c_void) {
