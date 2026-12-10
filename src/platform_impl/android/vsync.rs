@@ -288,9 +288,14 @@ impl VsyncHandle {
         }
     }
 
-    /// Notes that a redraw ended now: the app presented its frame in it.
+    /// Notes that a redraw ended now.
     pub(crate) fn redraw_ended(&self) {
         self.shared.pacer.redraw_ended(monotonic_nanos());
+    }
+
+    /// Notes that the app queued a frame now, on any thread.
+    pub(crate) fn frame_queued(&self) {
+        self.shared.pacer.presented(monotonic_nanos());
     }
 
     /// The first finger came down, or the last one lifted.
@@ -396,16 +401,17 @@ impl fmt::Display for Offsets {
 
 impl fmt::Display for Path {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        const NONE: &str = "a frame is drawn at once a refresh after the last, and the next vsync \
-                            draws nothing only while it is drawn";
+        const NONE: &str = "a frame is drawn at once from 3.5 ms after the last is queued, and \
+                            the next vsync draws nothing only while it is drawn";
         match self {
             Path::Rule(rule) => write!(f, "{rule:?} (debug.winit.drawnow), which needs no latches"),
             Path::Timeline => write!(f, "Latch, latches from the frame timeline"),
             Path::Estimated(latches, offsets) => write!(
                 f,
                 "Latch, latches estimated {:.2} ms after each frame time, every {:.2} ms \
-                 ({offsets}); the vsync after a frame drawn at once draws nothing only while it \
-                 is drawn",
+                 ({offsets}); the vsync after a frame drawn at once draws nothing while its frame \
+                 would reach the display with it, by when the app tells it queued that frame, or \
+                 else only while it is drawn",
                 ms(latches.deadline),
                 ms(latches.period)
             ),
@@ -421,9 +427,14 @@ impl fmt::Display for Path {
                  ms); {NONE}",
                 ms(*period)
             ),
-            Path::Dropped(gap) => {
-                write!(f, "Latch, no latch estimate (vsyncs {:.2} ms apart); {NONE}", ms(*gap))
-            },
+            // The pacer keeps the period of the dropped estimate.
+            Path::Dropped(gap) => write!(
+                f,
+                "Latch, no latch estimate (vsyncs {:.2} ms apart); a frame is drawn at once from \
+                 a refresh and 3.5 ms after the last is queued, and the next vsync draws nothing \
+                 only while it is drawn",
+                ms(*gap)
+            ),
         }
     }
 }

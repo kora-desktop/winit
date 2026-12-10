@@ -933,6 +933,12 @@ impl Window {
 
     pub fn pre_present_notify(&self) {}
 
+    pub fn frame_queued(&self) {
+        if let Some(vsync) = &self.redraw_requester.vsync {
+            vsync.frame_queued();
+        }
+    }
+
     pub fn inner_position(&self) -> Result<PhysicalPosition<i32>, error::NotSupportedError> {
         Err(error::NotSupportedError::new())
     }
