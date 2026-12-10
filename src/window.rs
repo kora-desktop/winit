@@ -2049,6 +2049,16 @@ pub enum ImePurpose {
     ///
     /// For example, that could alter OSK on Wayland to show extra buttons.
     Terminal,
+    /// The IME is used to input an email address: an OSK can show `@` and `.`.
+    Email,
+    /// The IME is used to input a web address.
+    Url,
+    /// The IME is used to input a number, which may have a sign and a decimal point.
+    Number,
+    /// The IME is used to input digits only, such as a code.
+    Digits,
+    /// The IME is used to input a phone number.
+    Phone,
 }
 
 /// An opaque token used to activate the [`Window`].
