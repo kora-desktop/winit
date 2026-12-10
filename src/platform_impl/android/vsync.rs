@@ -9,12 +9,12 @@
 //! A redraw asked for while nothing is drawn (the first after a rest, such as the first move of a
 //! touch) runs at once instead of at the next vsync, which is up to a refresh away. Each vsync
 //! callback tells when the display takes the next frames from the queue (its latches, from the
-//! frame timeline, API 33), and no frame starts before the display took the frame drawn at once:
-//! a frame drawn sooner could reach it in the same refresh and wait a refresh in the queue, and
-//! so would every frame after it. A vsync that comes before that latch has its frame drawn at the
-//! latch, so no refresh goes without a frame either. Before API 33 the latches are estimated from
-//! the display's vsync offsets, as Android's frame pacing library does; where those cannot be
-//! read, the frame drawn at once stands for the next vsync's, as with `1` below.
+//! frame timeline, API 33). The next vsync draws nothing when its frame could reach the display
+//! at the latch of the frame drawn at once: the two would share a refresh, and every frame after
+//! would wait a refresh in the queue. Otherwise it draws, and so does every vsync after it, as
+//! with `0` below. Before API 33 the latches are estimated from the display's vsync offsets, as
+//! Android's frame pacing library does; where those cannot be read, the frame drawn at once
+//! stands for the next vsync's, as with `1` below.
 //!
 //! `setprop debug.winit.drawnow` picks the rule, for comparing: `0` waits for the vsync, `1`
 //! takes the frame drawn at once for the next vsync's (that vsync draws nothing, which leaves a
@@ -41,7 +41,7 @@ use ndk::native_window::NativeWindow;
 
 use super::{refresh_rate, SharedFlagSetter};
 use crate::platform_impl::android_fast::{Follow, Touched};
-use crate::platform_impl::android_pacer::{Asked, DrawNow, Pacer, Slots, Vsync};
+use crate::platform_impl::android_pacer::{near_period, Asked, DrawNow, Pacer, Slots, Vsync};
 
 macro_rules! debug {
     ($($arg:tt)*) => {
@@ -258,7 +258,7 @@ impl VsyncHandle {
     /// Notes that a redraw begins now, for the pacer and for the log of how long after their
     /// vsync redraws begin.
     pub(crate) fn redraw_began(&self) {
-        self.shared.pacer.redraw_began();
+        self.shared.pacer.redraw_began(monotonic_nanos());
         let vsync = self.shared.last_vsync.load(Ordering::Acquire);
         if vsync == 0 || !self.shared.pacer.running() {
             return;
@@ -272,10 +272,7 @@ impl VsyncHandle {
 
     /// Notes that a redraw ended now: the app presented its frame in it.
     pub(crate) fn redraw_ended(&self) {
-        if self.shared.pacer.redraw_ended(monotonic_nanos()) {
-            // A vsync's frame waits for the latch of this one: the vsync thread draws it then.
-            self.looper.wake();
-        }
+        self.shared.pacer.redraw_ended(monotonic_nanos());
     }
 
     /// The first finger came down, or the last one lifted.
@@ -324,6 +321,10 @@ struct Context {
     /// When to read the vsync offsets again, and how many more times, while the display has not
     /// told its new mode.
     reread: Cell<Option<(i64, u8)>>,
+    /// Without the frame timeline, the frame time of the last callback of the current run, or 0,
+    /// and the last time between two callbacks in a row.
+    frame: Cell<i64>,
+    gap: Cell<i64>,
 }
 
 fn run(functions: Functions, shared: Arc<Shared>, sender: mpsc::SyncSender<Option<ForeignLooper>>) {
@@ -346,6 +347,8 @@ fn run(functions: Functions, shared: Arc<Shared>, sender: mpsc::SyncSender<Optio
         preferred: Cell::new(0.0),
         estimate: Cell::new(None),
         reread: Cell::new(None),
+        frame: Cell::new(0),
+        gap: Cell::new(0),
     });
     let data = &*context as *const Context as *mut c_void;
     if let Some(register) = functions.register_refresh_rate_callback {
@@ -357,17 +360,15 @@ fn run(functions: Functions, shared: Arc<Shared>, sender: mpsc::SyncSender<Optio
     while !context.shared.exit.load(Ordering::Acquire) {
         context.post_if_running();
         context.estimate_again();
-        context.draw_at_latch();
         let rate = context.ask_for_rate().then_some(LOOK_AGAIN);
-        let latch = context.shared.pacer.owed_at().map(|latch| {
+        let reread = context.reread.get().map(|(at, _)| {
             // The looper counts whole milliseconds and drops the rest: round up, never early.
-            let left = (latch - monotonic_nanos()).max(0) as u64;
+            let left = (at - monotonic_nanos()).max(0) as u64;
             Duration::from_millis((left + 999_999) / 1_000_000)
         });
-        let polled = match (rate, latch) {
-            (Some(rate), Some(latch)) => looper.poll_once_timeout(rate.min(latch)),
-            (None, Some(timeout)) | (Some(timeout), None) => looper.poll_once_timeout(timeout),
-            (None, None) => looper.poll_once(),
+        let polled = match rate.into_iter().chain(reread).min() {
+            Some(timeout) => looper.poll_once_timeout(timeout),
+            None => looper.poll_once(),
         };
         if polled.is_err() {
             break;
@@ -396,20 +397,6 @@ impl Context {
         }
     }
 
-    /// Draws the frame a vsync owes once the latch it waits for passed.
-    fn draw_at_latch(&self) {
-        let now = monotonic_nanos();
-        if self.shared.pacer.on_latch(now) {
-            if let Some((first, vsyncs, redraws)) = self.run.get() {
-                self.run.set(Some((first, vsyncs, redraws + 1)));
-            }
-            // No vsync is behind this frame, so its lag is not logged.
-            self.shared.last_vsync.store(0, Ordering::Release);
-            self.shared.redraw.set();
-            self.shared.main.wake();
-        }
-    }
-
     /// The slots a vsync callback tells, from its preferred frame timeline.
     ///
     /// # Safety
@@ -427,7 +414,7 @@ impl Context {
         } else {
             self.period.get()
         };
-        (period > 0).then_some(Slots { deadline, period })
+        (period > 0).then_some(Slots { deadline, period, spread: 0 })
     }
 
     /// Asks for the display's fastest rate, or stops asking. Returns whether it asks now.
@@ -495,6 +482,7 @@ impl Context {
             Vsync::Wait => self.run.set(Some((first, vsyncs + 1, redraws))),
             Vsync::Rest => {
                 self.run.set(None);
+                self.frame.set(0);
                 self.log_run(first, vsyncs, redraws);
             },
         }
@@ -547,9 +535,12 @@ impl Context {
             return;
         }
         let read = latches(&self.shared.app);
-        let period = self.period.get();
-        let estimate =
-            read.filter(|latches| period == 0 || (latches.period - period).abs() <= period / 8);
+        // Before API 30 no callback tells the period: the time between two vsyncs does.
+        let period = match self.period.get() {
+            0 => self.gap.get(),
+            period => period,
+        };
+        let estimate = read.filter(|latches| period == 0 || near_period(latches.period, period));
         // The display may not have told its new mode yet: read again in a while, a few times.
         self.reread.set(match (read, estimate, self.reread.get()) {
             (Some(_), None, None) => Some((monotonic_nanos() + REREAD, 10)),
@@ -557,7 +548,7 @@ impl Context {
             _ => None,
         });
         match estimate {
-            Some(Slots { deadline, period }) => debug!(
+            Some(Slots { deadline, period, .. }) => debug!(
                 "latches {:.2} ms after each frame time, every {:.2} ms",
                 deadline as f64 / 1e6,
                 period as f64 / 1e6
@@ -570,9 +561,23 @@ impl Context {
 
 unsafe extern "C" fn on_frame(frame_time_nanos: i64, data: *mut c_void) {
     let context = unsafe { &*(data as *const Context) };
-    let slots = context.estimate.get().map(|latches| Slots {
-        deadline: frame_time_nanos + latches.deadline,
-        period: latches.period,
+    let last = context.frame.replace(frame_time_nanos);
+    if last != 0 {
+        let gap = frame_time_nanos - last;
+        context.gap.set(gap);
+        // The display changed its mode without telling (no refresh rate callback before API 30,
+        // or not yet): drop the estimate until the offsets read again agree with the vsyncs.
+        if let Some(latches) = context.estimate.get() {
+            if !near_period(latches.period, gap) && context.reread.get().is_none() {
+                debug!("vsyncs {:.2} ms apart: latch estimate dropped", gap as f64 / 1e6);
+                context.estimate.set(None);
+                context.reread.set(Some((frame_time_nanos + REREAD, 10)));
+            }
+        }
+    }
+    let slots = context.estimate.get().map(|latches| {
+        let deadline = frame_time_nanos + latches.deadline;
+        Slots { deadline, ..latches }
     });
     context.vsync(frame_time_nanos, slots);
 }
@@ -580,9 +585,8 @@ unsafe extern "C" fn on_frame(frame_time_nanos: i64, data: *mut c_void) {
 /// How long to wait before reading the display's vsync offsets again.
 const REREAD: i64 = 100_000_000;
 
-/// When the display latches frames, as the frame pacing library reads it: the compositor wakes
-/// `period - presentation deadline + 1 ms` after the display's vsync, and apps
-/// `app vsync offset` after it. Returns the time from a frame time to a latch, and the period.
+/// The display's latches after each frame time, estimated from its vsync offsets as
+/// [`Slots::from_display`] tells.
 fn latches(app: &AndroidApp) -> Option<Slots> {
     // SAFETY: android-activity keeps the VM alive while `app` exists.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
@@ -623,15 +627,7 @@ fn latches(app: &AndroidApp) -> Option<Slots> {
             Ok((offset, deadline, rate))
         })
         .ok()?;
-    if !(1.0..=1000.0).contains(&rate) {
-        return None;
-    }
-    let period = (1e9 / rate as f64) as i64;
-    if deadline <= 0 || deadline > 2 * period || offset.abs() >= period {
-        return None;
-    }
-    let after = (period - deadline + 1_000_000 - offset).rem_euclid(period);
-    Some(Slots { deadline: if after == 0 { period } else { after }, period })
+    Slots::from_display(rate, offset, deadline)
 }
 
 unsafe extern "C" fn on_vsync(frame: *const c_void, data: *mut c_void) {
