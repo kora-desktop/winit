@@ -7,7 +7,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use android_activity::input::{
-    InputEvent, KeyAction, Keycode, MotionAction, TextInputAction, TextInputState, TextSpan,
+    ImeOptions, InputEvent, InputType, KeyAction, Keycode, MotionAction, TextInputAction,
+    TextInputState, TextSpan,
 };
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
@@ -885,6 +886,8 @@ pub struct PlatformSpecificWindowAttributes;
 pub(crate) struct Window {
     app: AndroidApp,
     redraw_requester: RedrawRequester,
+    /// The purpose the keyboard has, since a new one restarts its input.
+    ime_purpose: Mutex<ImePurpose>,
 }
 
 impl Window {
@@ -894,7 +897,11 @@ impl Window {
     ) -> Result<Self, error::OsError> {
         // FIXME this ignores requested window attributes
 
-        Ok(Self { app: el.app.clone(), redraw_requester: el.redraw_requester.clone() })
+        Ok(Self {
+            app: el.app.clone(),
+            redraw_requester: el.redraw_requester.clone(),
+            ime_purpose: Mutex::new(ImePurpose::Normal),
+        })
     }
 
     pub(crate) fn maybe_queue_on_main(&self, f: impl FnOnce(&Self) + Send + 'static) {
@@ -1047,7 +1054,29 @@ impl Window {
         }
     }
 
-    pub fn set_ime_purpose(&self, _purpose: ImePurpose) {}
+    pub fn set_ime_purpose(&self, purpose: ImePurpose) {
+        if std::mem::replace(&mut *self.ime_purpose.lock().unwrap(), purpose) == purpose {
+            return;
+        }
+        let text = InputType::TYPE_CLASS_TEXT;
+        let number = InputType::TYPE_CLASS_NUMBER;
+        let input_type = match purpose {
+            ImePurpose::Password => text | InputType::TYPE_TEXT_VARIATION_PASSWORD,
+            ImePurpose::Terminal => text | InputType::TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+            ImePurpose::Email => text | InputType::TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+            ImePurpose::Url => text | InputType::TYPE_TEXT_VARIATION_URI,
+            ImePurpose::Number => {
+                number | InputType::TYPE_NUMBER_FLAG_SIGNED | InputType::TYPE_NUMBER_FLAG_DECIMAL
+            },
+            ImePurpose::Digits => number,
+            ImePurpose::Phone => InputType::TYPE_CLASS_PHONE,
+            _ => text,
+        };
+        // GameActivity's own default, which the keyboard opened with before.
+        let mut options = ImeOptions::IME_FLAG_NO_FULLSCREEN;
+        options.set_action(TextInputAction::Done);
+        self.app.set_ime_editor_info(input_type, TextInputAction::Done, options);
+    }
 
     pub fn set_ime_surrounding_text(&self, surrounding: Option<crate::window::ImeSurroundingText>) {
         let Some(surrounding) = surrounding else { return };
