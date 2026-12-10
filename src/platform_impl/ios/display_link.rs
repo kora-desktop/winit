@@ -27,6 +27,12 @@ extern "C" {
     fn CACurrentMediaTime() -> f64;
 }
 
+/// Seconds on the clock of `CADisplayLink` and `UITouch` timestamps.
+pub(crate) fn media_time() -> f64 {
+    // SAFETY: reads a clock.
+    unsafe { CACurrentMediaTime() }
+}
+
 #[repr(C)]
 struct FrameRateRange {
     minimum: f32,

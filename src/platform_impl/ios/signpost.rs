@@ -1,6 +1,7 @@
-//! Marks for profiling builds: each vsync, each touch UIKit hands the view and the display
-//! link pausing, in Instruments' Points of Interest track (`frame-trace` feature). Without
-//! the feature they compile to nothing.
+//! Marks for profiling builds: each vsync and what it found, each redraw asked for, each touch
+//! UIKit hands the view with its position and age, and the display link pausing, in
+//! Instruments' Points of Interest track (`frame-trace` feature). Without the feature they
+//! compile to nothing.
 
 /// Marks an instant whose name is built only while a trace records the app; an empty name
 /// marks nothing.
