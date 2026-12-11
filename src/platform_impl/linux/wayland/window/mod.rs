@@ -11,8 +11,12 @@ use sctk::reexports::client::{Proxy, QueueHandle};
 
 use sctk::compositor::{CompositorState, Region, SurfaceData};
 use sctk::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
-use sctk::shell::xdg::window::{Window as SctkWindow, WindowDecorations};
-use sctk::shell::WaylandSurface;
+use sctk::shell::xdg::window::WindowDecorations;
+
+mod configure;
+mod shell;
+pub use configure::Configure;
+pub use shell::ShellWindow;
 
 use tracing::{debug, warn};
 
@@ -42,7 +46,7 @@ pub use state::WindowState;
 /// The Wayland window.
 pub struct Window {
     /// Reference to the underlying SCTK window.
-    window: SctkWindow,
+    window: ShellWindow,
 
     /// Window id.
     window_id: WindowId,
@@ -116,8 +120,24 @@ impl Window {
             WindowDecorations::RequestClient
         };
 
-        let window =
-            state.xdg_shell.create_window(surface.clone(), default_decorations, &queue_handle);
+        let pip_manager =
+            state.pip_manager.as_ref().filter(|_| attributes.platform_specific.picture_in_picture);
+        if attributes.platform_specific.picture_in_picture && pip_manager.is_none() {
+            warn!("xdg_wm_pip_v1 unsupported by the compositor; the window is a toplevel");
+        }
+        let window = match pip_manager {
+            Some(manager) => ShellWindow::Pip(manager.create(
+                state.xdg_shell.xdg_wm_base(),
+                surface.clone(),
+                attributes.platform_specific.name.as_ref().map(|name| name.general.clone()),
+                &queue_handle,
+            )),
+            None => ShellWindow::Toplevel(state.xdg_shell.create_window(
+                surface.clone(),
+                default_decorations,
+                &queue_handle,
+            )),
+        };
 
         let mut window_state = WindowState::new(
             event_loop_window_target.connection.clone(),
@@ -216,7 +236,9 @@ impl Window {
         if attributes.platform_specific.wayland_modal {
             match state.xdg_dialog.as_ref() {
                 Some(xdg_dialog) => {
-                    window_state.set_dialog(xdg_dialog.modal(window.xdg_toplevel(), &queue_handle))
+                    if let Some(toplevel) = window.xdg_toplevel() {
+                        window_state.set_dialog(xdg_dialog.modal(toplevel, &queue_handle))
+                    }
                 },
                 None => warn!("xdg-dialog unsupported by the compositor; the window is not modal"),
             }
@@ -296,7 +318,7 @@ impl Window {
     }
 
     pub(crate) fn xdg_toplevel(&self) -> Option<NonNull<c_void>> {
-        NonNull::new(self.window.xdg_toplevel().id().as_ptr().cast())
+        NonNull::new(self.window.xdg_toplevel()?.id().as_ptr().cast())
     }
 
     pub(crate) fn wl_surface_ptr(&self) -> Option<NonNull<c_void>> {
@@ -768,7 +790,9 @@ impl Window {
             return;
         };
         let icon = window_icon.as_ref().map(|icon| (icon.rgba.as_slice(), icon.width, icon.height));
-        toplevel_icon.lock().unwrap().set(self.window.xdg_toplevel(), icon, &self.queue_handle);
+        if let Some(toplevel) = self.window.xdg_toplevel() {
+            toplevel_icon.lock().unwrap().set(toplevel, icon, &self.queue_handle);
+        }
     }
 
     #[inline]

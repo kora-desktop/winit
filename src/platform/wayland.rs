@@ -938,6 +938,16 @@ pub trait WindowAttributesExtWayland {
     /// the app: the compositor keeps the parent's focus and input on this window until it
     /// closes (`xdg_wm_dialog_v1`). No-op if the compositor lacks the global.
     fn with_wayland_modal(self, modal: bool) -> Self;
+
+    /// Show the window as a picture-in-picture surface (`xdg_wm_pip_v1`): the compositor keeps it
+    /// small, in a corner and above every window, picks its size within bounds it sends, and
+    /// may close it ([`WindowEvent::CloseRequested`]). A pip has no title bar, no minimize,
+    /// maximize or fullscreen; [`Window::drag_window`] moves it. Where the compositor lacks
+    /// the global it is an ordinary toplevel.
+    ///
+    /// [`WindowEvent::CloseRequested`]: crate::event::WindowEvent::CloseRequested
+    /// [`Window::drag_window`]: crate::window::Window::drag_window
+    fn with_picture_in_picture(self, picture_in_picture: bool) -> Self;
 }
 
 impl WindowAttributesExtWayland for WindowAttributes {
@@ -963,6 +973,12 @@ impl WindowAttributesExtWayland for WindowAttributes {
     #[inline]
     fn with_wayland_modal(mut self, modal: bool) -> Self {
         self.platform_specific.wayland_modal = modal;
+        self
+    }
+
+    #[inline]
+    fn with_picture_in_picture(mut self, picture_in_picture: bool) -> Self {
+        self.platform_specific.picture_in_picture = picture_in_picture;
         self
     }
 }
@@ -993,5 +1009,13 @@ mod tests {
         assert!(attributes.platform_specific.halo_header_overlay);
         let attributes = attributes.with_halo_header_overlay(false);
         assert!(!attributes.platform_specific.halo_header_overlay);
+    }
+
+    #[test]
+    fn picture_in_picture_is_opt_in() {
+        let attributes = WindowAttributes::default();
+        assert!(!attributes.platform_specific.picture_in_picture);
+        let attributes = attributes.with_picture_in_picture(true);
+        assert!(attributes.platform_specific.picture_in_picture);
     }
 }
