@@ -53,7 +53,7 @@ use crate::platform_impl::wayland::types::xdg_popup::{
     PopupState,
 };
 use crate::platform_impl::wayland::types::xdg_toplevel_icon::ToplevelIconManager;
-use crate::platform_impl::wayland::window::{WindowRequests, WindowState};
+use crate::platform_impl::wayland::window::{Configure, WindowRequests, WindowState};
 use crate::platform_impl::wayland::{WaylandError, WindowId};
 use crate::platform_impl::OsError;
 
@@ -175,6 +175,9 @@ pub struct WinitState {
     /// Authenticated mapped-window identity lookup.
     pub identity_manager: Option<IdentityManager>,
 
+    /// Makes picture-in-picture windows (`xdg_wm_pip_v1`).
+    pub pip_manager: Option<crate::platform_impl::wayland::types::xdg_pip::PipManager>,
+
     /// Publishes windows' commands to the shell.
     pub app_commands_manager: Option<AppCommandsManager>,
 
@@ -278,6 +281,11 @@ impl WinitState {
             tooltip_manager: CosmicTooltipManager::new(globals, queue_handle).ok(),
             halo_header_manager: KoraHaloHeaderManager::new(globals, queue_handle).ok(),
             identity_manager: IdentityManager::new(globals, queue_handle).ok(),
+            pip_manager: crate::platform_impl::wayland::types::xdg_pip::PipManager::new(
+                globals,
+                queue_handle,
+            )
+            .ok(),
             app_commands_manager: AppCommandsManager::new(globals, queue_handle).ok(),
 
             dnd_manager: WaylandDndManager::new(globals, queue_handle).ok(),
@@ -386,8 +394,25 @@ impl WindowHandler for WinitState {
         configure: WindowConfigure,
         _serial: u32,
     ) {
-        let window_id = super::make_wid(window.wl_surface());
+        self.apply_window_configure(super::make_wid(window.wl_surface()), configure.into());
+    }
+}
 
+impl WinitState {
+    /// The compositor configured picture-in-picture window `surface`, as a toplevel's configure.
+    pub fn pip_configure(&mut self, surface: &WlSurface, configure: Configure) {
+        let window_id = super::make_wid(surface);
+        if self.windows.get_mut().contains_key(&window_id) {
+            self.apply_window_configure(window_id, configure);
+        }
+    }
+
+    /// The compositor closed picture-in-picture window `surface`: the app hears a close request.
+    pub fn pip_closed(&mut self, surface: &WlSurface) {
+        Self::queue_close(&mut self.window_compositor_updates, super::make_wid(surface));
+    }
+
+    fn apply_window_configure(&mut self, window_id: WindowId, configure: Configure) {
         let pos = if let Some(pos) =
             self.window_compositor_updates.iter().position(|update| update.window_id == window_id)
         {
@@ -589,7 +614,7 @@ pub struct WindowCompositorUpdate {
     /// dispatch cycle (e.g. during animated resize), only the latest is stored
     /// and applied once, avoiding hundreds of intermediate resize/geometry
     /// writes that can overflow the Wayland socket buffer.
-    pub pending_configure: Option<WindowConfigure>,
+    pub pending_configure: Option<Configure>,
 }
 
 impl WindowCompositorUpdate {

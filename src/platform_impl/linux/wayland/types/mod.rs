@@ -19,5 +19,6 @@ pub mod wp_viewporter;
 pub mod xdg_activation;
 pub mod xdg_dialog;
 pub mod xdg_foreign;
+pub mod xdg_pip;
 pub mod xdg_popup;
 pub mod xdg_toplevel_icon;

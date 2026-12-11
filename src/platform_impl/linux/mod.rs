@@ -88,6 +88,10 @@ pub struct PlatformSpecificWindowAttributes {
     /// Wayland-only: mark the window modal to its parent (`xdg_wm_dialog_v1`).
     #[cfg(wayland_platform)]
     pub wayland_modal: bool,
+    /// Wayland-only: show the window as a picture-in-picture surface (`xdg_wm_pip_v1`), small
+    /// and above every window, instead of a toplevel. A toplevel where the compositor lacks it.
+    #[cfg(wayland_platform)]
+    pub picture_in_picture: bool,
     #[cfg(x11_platform)]
     pub x11: X11WindowAttributes,
 }
@@ -117,6 +121,8 @@ impl Default for PlatformSpecificWindowAttributes {
             halo_header_overlay: false,
             #[cfg(wayland_platform)]
             wayland_modal: false,
+            #[cfg(wayland_platform)]
+            picture_in_picture: false,
             #[cfg(x11_platform)]
             x11: X11WindowAttributes {
                 visual_id: None,
