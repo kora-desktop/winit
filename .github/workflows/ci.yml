@@ -121,6 +121,9 @@ jobs:
            cargo update -p wasm-bindgen --precise 0.2.105
            # ahash 0.8.15 pulls getrandom 0.4, which needs edition 2024 (Rust 1.85).
            cargo update -p ahash --precise 0.8.11
+           # ab_glyph 0.2.33 is edition 2024, and 0.2.29 to 0.2.32 break against ttf-parser 0.25.1+.
+           # 0.2.28 builds on 1.70 and takes owned_ttf_parser and ttf-parser down with it.
+           cargo update -p ab_glyph --precise 0.2.28
 
     - name: Install GCC Multilib
       if: (matrix.platform.os == 'ubuntu-latest') && contains(matrix.platform.target, 'i686')
