@@ -883,8 +883,6 @@ impl ActiveEventLoop {
         parent_popup: Option<PopupId>,
     ) -> Option<PopupId> {
         use sctk::compositor::Surface;
-        use sctk::shell::xdg::XdgSurface as XdgSurfaceTrait;
-        use sctk::shell::WaylandSurface;
 
         let mut state = self.state.borrow_mut();
 
