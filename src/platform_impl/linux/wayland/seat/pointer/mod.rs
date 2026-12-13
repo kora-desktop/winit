@@ -229,31 +229,15 @@ impl PointerHandler for WinitState {
                     );
                 },
                 PointerEventKind::Axis { horizontal, vertical, source, .. } => {
-                    // Get the current phase.
                     let mut pointer_data = pointer.winit_data().inner.lock().unwrap();
+                    let phase = scroll_phase(pointer_data.phase, &horizontal, &vertical, source);
 
-                    let is_wheel =
-                        matches!(source, Some(AxisSource::Wheel | AxisSource::WheelTilt))
-                            || horizontal.discrete != 0
-                            || vertical.discrete != 0;
-
-                    // Figure out what to do about start/ended phases here.
-                    //
-                    // Figure out how to deal with `Started`. Also the `Ended` is not guaranteed
-                    // to be sent for mouse wheels.
-                    let phase = if horizontal.stop || vertical.stop {
-                        TouchPhase::Ended
+                    // Only fingers have a scroll under way, so one after a wheel starts anew.
+                    pointer_data.phase = if has_phases(&horizontal, &vertical, source) {
+                        phase
                     } else {
-                        match pointer_data.phase {
-                            // Wheel scroll only results in moved events.
-                            _ if is_wheel => TouchPhase::Moved,
-                            TouchPhase::Started | TouchPhase::Moved => TouchPhase::Moved,
-                            _ => TouchPhase::Started,
-                        }
+                        TouchPhase::Ended
                     };
-
-                    // Update the phase.
-                    pointer_data.phase = phase;
 
                     let delta = scroll_delta(&horizontal, &vertical, source, scale_factor);
 
@@ -264,6 +248,32 @@ impl PointerHandler for WinitState {
                 },
             }
         }
+    }
+}
+
+/// Whether a scroll begins and ends, as that of fingers on a touchpad does. A compositor need not
+/// tell when a wheel or a pointing stick, whose source is `continuous`, stops.
+fn has_phases(horizontal: &AxisScroll, vertical: &AxisScroll, source: Option<AxisSource>) -> bool {
+    !matches!(source, Some(AxisSource::Wheel | AxisSource::WheelTilt | AxisSource::Continuous))
+        && horizontal.discrete == 0
+        && vertical.discrete == 0
+}
+
+/// The phase of one pointer frame's scroll, after a frame of phase `previous`.
+fn scroll_phase(
+    previous: TouchPhase,
+    horizontal: &AxisScroll,
+    vertical: &AxisScroll,
+    source: Option<AxisSource>,
+) -> TouchPhase {
+    if horizontal.stop || vertical.stop {
+        TouchPhase::Ended
+    } else if !has_phases(horizontal, vertical, source)
+        || matches!(previous, TouchPhase::Started | TouchPhase::Moved)
+    {
+        TouchPhase::Moved
+    } else {
+        TouchPhase::Started
     }
 }
 
@@ -663,6 +673,25 @@ mod tests {
 
         assert_eq!(scroll_delta(&none, &notch, None, 1.0), MouseScrollDelta::LineDelta(0.0, -1.0));
         assert_eq!(scroll_delta(&none, &nudge, None, 1.0), pixels(-2.0));
+    }
+
+    #[test]
+    fn only_fingers_begin_a_scroll() {
+        let turn = AxisScroll { absolute: 4.0, discrete: 0, stop: false };
+        let none = AxisScroll::default();
+        let phase = |previous, source| scroll_phase(previous, &none, &turn, Some(source));
+
+        assert_eq!(phase(TouchPhase::Ended, AxisSource::Finger), TouchPhase::Started);
+        assert_eq!(phase(TouchPhase::Started, AxisSource::Finger), TouchPhase::Moved);
+        for source in [AxisSource::Wheel, AxisSource::WheelTilt, AxisSource::Continuous] {
+            assert_eq!(phase(TouchPhase::Ended, source), TouchPhase::Moved, "{source:?}");
+            assert!(!has_phases(&none, &turn, Some(source)), "{source:?}");
+        }
+
+        // A swipe along one axis stops on that one alone.
+        let stop = AxisScroll { stop: true, ..AxisScroll::default() };
+        let ended = scroll_phase(TouchPhase::Moved, &none, &stop, Some(AxisSource::Finger));
+        assert_eq!(ended, TouchPhase::Ended);
     }
 
     fn pixels(y: f64) -> MouseScrollDelta {
