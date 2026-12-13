@@ -76,3 +76,5 @@ changelog entry.
 - On iOS, update the safe area when the screen turns, in an app that adopts the UIScene lifecycle.
 - On Wayland, a scroll of a pointing stick is `TouchPhase::Moved` throughout, as a wheel's is, and
   a touchpad's that follows a wheel's begins with `TouchPhase::Started`.
+- On Wayland, a touchpad's scroll begins with `TouchPhase::Started` after the pointer left in the
+  middle of one, whose end went to another surface.
