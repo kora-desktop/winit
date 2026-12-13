@@ -976,6 +976,10 @@ impl Window {
         }
     }
 
+    pub fn frame_time(&self) -> Option<std::time::Instant> {
+        self.redraw_requester.vsync.as_ref().and_then(VsyncHandle::frame_time)
+    }
+
     pub fn inner_position(&self) -> Result<PhysicalPosition<i32>, error::NotSupportedError> {
         Err(error::NotSupportedError::new())
     }

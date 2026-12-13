@@ -125,6 +125,12 @@ pub trait WindowExtAndroid {
     ///
     /// [`WindowEvent::RedrawRequested`]: crate::event::WindowEvent::RedrawRequested
     fn frame_queued(&self);
+
+    /// The time of the display vsync that the current redraw follows, for placing what moves:
+    /// these are a refresh apart, while redraws begin up to a few milliseconds after them.
+    /// `None` when no vsync was behind the redraw: the first after a rest, which is drawn at
+    /// once, and every redraw where the system has no choreographer (before API 29).
+    fn frame_time(&self) -> Option<std::time::Instant>;
 }
 
 /// Distances from each edge of a window, in physical pixels.
@@ -151,6 +157,10 @@ impl WindowExtAndroid for Window {
 
     fn frame_queued(&self) {
         self.window.frame_queued()
+    }
+
+    fn frame_time(&self) -> Option<std::time::Instant> {
+        self.window.frame_time()
     }
 }
 

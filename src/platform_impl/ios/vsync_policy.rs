@@ -3,6 +3,8 @@
 //! Nothing here needs UIKit, so its tests run on any host.
 #![cfg_attr(not(ios_platform), allow(dead_code))]
 
+use std::time::Duration;
+
 /// Vsyncs with nothing to draw before the link pauses. A link resumed right after it paused
 /// fires a vsync late, so a single missed request would cost two refreshes instead of one.
 pub(crate) const IDLE_VSYNCS: u32 = 2;
@@ -19,6 +21,13 @@ pub(crate) fn pause_when_idle(enabled: bool, held: bool, idle: u32) -> bool {
         return true;
     }
     !held && idle >= IDLE_VSYNCS
+}
+
+/// How long from `now` a frame with this `target` reaches the screen, both in seconds; `None` when
+/// that time has passed, or is too far off to be the next refresh.
+pub(crate) fn until_shown(target: f64, now: f64) -> Option<Duration> {
+    let left = target - now;
+    (left > 0.0 && left < 0.2).then(|| Duration::from_secs_f64(left))
 }
 
 /// The touch state and the idle vsyncs counted since the link last resumed or a finger
@@ -89,6 +98,16 @@ mod tests {
         policy.reset_idle();
         assert!(!policy.idle(true));
         assert!(policy.idle(true));
+    }
+
+    #[test]
+    fn a_frame_is_shown_at_its_target_until_that_passes() {
+        assert_eq!(until_shown(100.25, 100.125), Some(Duration::from_millis(125)));
+        assert_eq!(until_shown(100.0, 100.0), None);
+        assert_eq!(until_shown(100.0, 130.0), None);
+        // No vsync yet, or a clock that is not the link's.
+        assert_eq!(until_shown(0.0, 100.0), None);
+        assert_eq!(until_shown(500.0, 100.0), None);
     }
 
     #[test]
