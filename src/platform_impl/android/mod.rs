@@ -7,8 +7,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use android_activity::input::{
-    ImeOptions, InputEvent, InputType, KeyAction, Keycode, MotionAction, MotionEvent,
-    TextInputAction, TextInputState, TextSpan,
+    ImeOptions, InputEvent, InputType, KeyAction, Keycode, MotionAction, MotionEvent, Source,
+    TextInputAction, TextInputState, TextSpan, ToolType,
 };
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
@@ -24,6 +24,7 @@ use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEve
 use crate::keyboard::{Key, KeyLocation, NamedKey};
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::android_reopen::{ReopenOnTap, SLOP};
+use crate::platform_impl::android_resample::{Finger, Resampler, Sample};
 use crate::platform_impl::{ime_text as ime, Fullscreen};
 use crate::window::{
     self, CursorGrabMode, CustomCursor, CustomCursorSource, ImePurpose, ResizeDirection, Theme,
@@ -48,10 +49,27 @@ static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 static IME_DISABLED: AtomicBool = AtomicBool::new(false);
 /// Set while the app asks for the soft keyboard, whether or not it is on screen.
 static KEYBOARD_WANTED: AtomicBool = AtomicBool::new(false);
+/// Whether the app wants moves placed for its frames; see `set_touch_resampling`.
+pub(crate) static TOUCH_RESAMPLING: AtomicBool = AtomicBool::new(false);
 /// Counts the times the window cleared the soft keyboard's text.
 static IME_RESETS: AtomicUsize = AtomicUsize::new(0);
 /// The soft keyboard's text against the app's; the window reads it when the app's text changes.
 static IME: Mutex<ime::ImeText> = Mutex::new(ime::ImeText::new());
+
+/// Where a motion event has the fingers.
+fn sample(motion: &MotionEvent<'_>) -> Sample {
+    let finger = |pointer: android_activity::input::Pointer<'_>| Finger {
+        id: pointer.pointer_id(),
+        x: pointer.x(),
+        y: pointer.y(),
+        pressure: pointer.pressure(),
+    };
+    Sample {
+        device: motion.device_id(),
+        time: motion.event_time(),
+        fingers: motion.pointers().map(finger).collect(),
+    }
+}
 
 /// Returns the minimum `Option<Duration>`, taking into account that `None`
 /// equates to an infinite timeout, not a zero timeout (so can't just use
@@ -172,6 +190,8 @@ pub struct EventLoop<T: 'static> {
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
     reopen_on_tap: ReopenOnTap,
+    resampler: Resampler,
+    forced_resampling: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,6 +256,8 @@ impl<T: 'static> EventLoop<T> {
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
             reopen_on_tap: ReopenOnTap::default(),
+            resampler: Resampler::default(),
+            forced_resampling: vsync::forced_resampling(),
         })
     }
 
@@ -401,7 +423,9 @@ impl<T: 'static> EventLoop<T> {
             }
 
             pending_redraw |= self.redraw_flag.get_and_reset();
-            if pending_redraw {
+            // The app takes in its events on `AboutToWait`, so a frame that tells of a move is
+            // drawn by the next iteration, which follows at once.
+            if pending_redraw && !self.tell_frame_moves(callback) {
                 pending_redraw = false;
                 if let Some(vsync) = &self.vsync {
                     vsync.redraw_began();
@@ -441,8 +465,26 @@ impl<T: 'static> EventLoop<T> {
         F: FnMut(event::Event<T>, &RootAEL),
     {
         let mut input_status = InputStatus::Handled;
+        let resampled = matches!(event, InputEvent::MotionEvent(motion) if self.resamples(motion));
+        if !resampled {
+            // The app hears everything in the order it happened.
+            let held = self.resampler.newest();
+            self.tell_move(held, callback);
+        }
         match event {
+            InputEvent::MotionEvent(motion_event) if resampled => {
+                self.follow_tap(android_app, motion_event);
+                let hold = self.vsync.as_ref().is_some_and(VsyncHandle::draws_moves);
+                let told = self.resampler.moved(sample(motion_event), hold);
+                self.tell_move(told, callback);
+                if let Some(vsync) = self.vsync.as_ref().filter(|_| hold) {
+                    vsync.ask();
+                }
+            },
             InputEvent::MotionEvent(motion_event) => {
+                let down =
+                    matches!(motion_event.action(), MotionAction::Down | MotionAction::PointerDown);
+                self.resampler.restart(down.then(|| sample(motion_event)));
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
 
@@ -576,6 +618,56 @@ impl<T: 'static> EventLoop<T> {
     }
 
     /// Tells a tap from the other touches, for [`ReopenOnTap`].
+    fn resamples(&self, motion: &MotionEvent<'_>) -> bool {
+        self.forced_resampling.unwrap_or_else(|| TOUCH_RESAMPLING.load(Ordering::Relaxed))
+            && motion.action() == MotionAction::Move
+            && motion.source() == Source::Touchscreen
+            && motion
+                .pointers()
+                .all(|pointer| matches!(pointer.tool_type(), ToolType::Finger | ToolType::Unknown))
+    }
+
+    /// Tells the app where the fingers are in the frame about to be drawn. Returns whether that is
+    /// news to it.
+    fn tell_frame_moves<F>(&mut self, callback: &mut F) -> bool
+    where
+        F: FnMut(event::Event<T>, &RootAEL),
+    {
+        let Some(vsync) = &self.vsync else { return false };
+        let place = match vsync.frame_nanos() {
+            Some(vsync) => self.resampler.frame(vsync),
+            None => self.resampler.newest(),
+        };
+        if self.resampler.holds() {
+            vsync.ask();
+        }
+        self.tell_move(place, callback)
+    }
+
+    fn tell_move<F>(&self, place: Option<Sample>, callback: &mut F) -> bool
+    where
+        F: FnMut(event::Event<T>, &RootAEL),
+    {
+        let Some(Sample { device, fingers, .. }) = place else { return false };
+        if let Some(vsync) = &self.vsync {
+            vsync.tells_move();
+        }
+        for Finger { id, x, y, pressure } in fingers {
+            let event = event::Event::WindowEvent {
+                window_id: window::WindowId(WindowId),
+                event: event::WindowEvent::Touch(event::Touch {
+                    device_id: event::DeviceId(DeviceId(device)),
+                    phase: event::TouchPhase::Moved,
+                    location: PhysicalPosition { x: x as _, y: y as _ },
+                    id: id as u64,
+                    force: Some(Force::Normalized(pressure as f64)),
+                }),
+            };
+            callback(event, self.window_target());
+        }
+        true
+    }
+
     fn follow_tap(&mut self, app: &AndroidApp, motion: &MotionEvent<'_>) {
         let finger = motion.pointer_at_index(0);
         match motion.action() {

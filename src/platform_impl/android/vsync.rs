@@ -79,6 +79,16 @@ const LOOK_AGAIN: Duration = Duration::from_millis(150);
 /// Whether the window may ask for the display's fastest refresh rate.
 pub(crate) static FAST_WHILE_TOUCHED: AtomicBool = AtomicBool::new(true);
 
+/// What `setprop debug.winit.resample` says of touch resampling whatever the app asks, for
+/// comparing: `0` is off, `1` on.
+pub(crate) fn forced_resampling() -> Option<bool> {
+    match system_property(c"debug.winit.resample").as_deref() {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    }
+}
+
 /// The choreographer and window functions, looked up at run time: `postFrameCallback64` needs
 /// API 29, the refresh rate callback and the window's frame rate API 30, the frame timeline
 /// API 33, and the app may run on older releases.
@@ -172,6 +182,8 @@ struct Shared {
     main: AndroidAppWaker,
     /// The vsync of the redraw last let through, in `CLOCK_MONOTONIC` nanoseconds.
     last_vsync: AtomicI64,
+    /// The app asked for a redraw since it last heard that a finger moved.
+    asked: AtomicBool,
     /// The next vsync logs how the latches are known: the window has a new surface.
     tell: AtomicBool,
     /// How long after its vsync each redraw began, in microseconds, for the log.
@@ -243,6 +255,7 @@ impl VsyncHandle {
             redraw,
             main: app.create_waker(),
             last_vsync: AtomicI64::new(0),
+            asked: AtomicBool::new(false),
             tell: AtomicBool::new(true),
             lags: Mutex::new(Vec::new()),
             touched: Mutex::new(Touched::new()),
@@ -259,7 +272,14 @@ impl VsyncHandle {
         Some(Self { shared, looper })
     }
 
+    /// The app asks for a redraw.
     pub(crate) fn request(&self) {
+        self.shared.asked.store(true, Ordering::Release);
+        self.ask();
+    }
+
+    /// Asks for the redraw that tells the app of a move held for it.
+    pub(crate) fn ask(&self) {
         match self.shared.pacer.ask(self.shared.draw_now, monotonic_nanos()) {
             Asked::DrawNow => {
                 // No vsync is behind this frame, so its lag is not logged.
@@ -308,6 +328,22 @@ impl VsyncHandle {
                 Instant::now().checked_sub(Duration::from_nanos(ago))
             },
         }
+    }
+
+    /// The vsync of the redraw last let through, in `CLOCK_MONOTONIC` nanoseconds.
+    pub(crate) fn frame_nanos(&self) -> Option<i64> {
+        Some(self.shared.last_vsync.load(Ordering::Acquire)).filter(|vsync| *vsync != 0)
+    }
+
+    /// The app is about to hear that a finger moved.
+    pub(crate) fn tells_move(&self) {
+        self.shared.asked.store(false, Ordering::Release);
+    }
+
+    /// Whether frames are being drawn, and the app answers moves by asking for them. An app that
+    /// does not would otherwise redraw for as long as a finger moves.
+    pub(crate) fn draws_moves(&self) -> bool {
+        self.shared.pacer.running() && self.shared.asked.load(Ordering::Acquire)
     }
 
     /// The first finger came down, or the last one lifted.
