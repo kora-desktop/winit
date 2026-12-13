@@ -154,6 +154,10 @@ impl Inner {
 
     pub fn pre_present_notify(&self) {}
 
+    pub fn frame_time(&self) -> Option<std::time::Instant> {
+        app_state::frame_time(MainThreadMarker::new()?)
+    }
+
     pub fn inner_position(&self) -> Result<PhysicalPosition<i32>, NotSupportedError> {
         let screen_frame = self.screen_frame();
         let position =

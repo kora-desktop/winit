@@ -482,6 +482,11 @@ pub(crate) fn request_vsync_redraw(mtm: MainThreadMarker, window: Retained<Winit
     this.display_link.get_or_insert_with(|| DisplayLink::new(mtm)).set_paused(false);
 }
 
+/// When the frame drawn now reaches the screen; `None` when no vsync is behind it.
+pub(crate) fn frame_time(mtm: MainThreadMarker) -> Option<Instant> {
+    AppState::get_mut(mtm).display_link.as_ref()?.frame_time()
+}
+
 /// Keeps the display link running while a finger is on the screen.
 pub(crate) fn set_touch_held(mtm: MainThreadMarker, held: bool) {
     let mut this = AppState::get_mut(mtm);
@@ -493,10 +498,10 @@ pub(crate) fn set_touch_held(mtm: MainThreadMarker, held: bool) {
 
 /// Queues the windows waiting for a vsync; they get `RedrawRequested` before the run loop
 /// sleeps again. Pauses the link once vsyncs pass with nothing to draw and no finger is down.
-pub(crate) fn display_link_fired(mtm: MainThreadMarker, timestamp: f64) {
+pub(crate) fn display_link_fired(mtm: MainThreadMarker, timestamp: f64, target: f64) {
     let mut this = AppState::get_mut(mtm);
     if let Some(link) = &this.display_link {
-        link.tick(timestamp);
+        link.tick(timestamp, target);
     }
     let windows = mem::take(&mut this.vsync_redraws);
     signpost::mark_with(|| {
