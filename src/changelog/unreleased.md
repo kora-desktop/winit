@@ -47,6 +47,7 @@ changelog entry.
   off.
 - On Android, add `WindowExtAndroid::frame_time()`, the vsync the current redraw follows, so what
   moves advances evenly although redraws begin up to a few milliseconds after their vsync.
+- On iOS, add `WindowExtIOS::frame_time()`, when the frame of the current redraw reaches the screen.
 - On Wayland, send `WindowEvent::Occluded` when the compositor suspends or resumes the window.
 - On Wayland, add `WindowExtWayland::kora_identity()` and `WindowEvent::IdentityChanged`
   for compositor-authenticated Kora window identifiers and process workspaces.

@@ -2,6 +2,7 @@
 //! its full rate. On ProMotion iPhones the rate goes above 60 Hz only when the app's Info.plist
 //! sets `CADisableMinimumFrameDurationOnPhone`.
 use std::cell::Cell;
+use std::time::Instant;
 
 use core_foundation::runloop::kCFRunLoopCommonModes;
 use objc2::encode::{Encode, Encoding};
@@ -14,7 +15,7 @@ use objc2_foundation::{MainThreadMarker, NSInteger};
 use objc2_ui_kit::UIScreen;
 
 use super::vsync_policy::VsyncPolicy;
-use super::{app_state, signpost};
+use super::{app_state, signpost, vsync_policy};
 
 macro_rules! debug {
     ($($arg:tt)*) => {
@@ -60,8 +61,8 @@ declare_class!(
         #[method(tick:)]
         fn tick(&self, link: &AnyObject) {
             let timestamp: f64 = unsafe { msg_send![link, timestamp] };
+            let target: f64 = unsafe { msg_send![link, targetTimestamp] };
             signpost::mark_with(|| {
-                let target: f64 = unsafe { msg_send![link, targetTimestamp] };
                 // `duration` is the top rate; the real frame period is the span to the target.
                 let period = target - timestamp;
                 let now = unsafe { CACurrentMediaTime() };
@@ -72,7 +73,7 @@ declare_class!(
                     (period * 1e6).round()
                 )
             });
-            app_state::display_link_fired(MainThreadMarker::from(self), timestamp);
+            app_state::display_link_fired(MainThreadMarker::from(self), timestamp, target);
         }
     }
 );
@@ -83,6 +84,8 @@ pub(crate) struct DisplayLink {
     /// The first vsync timestamp and the number of vsyncs since the link last resumed.
     run: Cell<Option<(f64, u32)>>,
     last: Cell<f64>,
+    /// When the frame of the last vsync reaches the screen.
+    target: Cell<f64>,
     /// A finger is on the screen: the link keeps running, as Flutter's touch rate correction
     /// does, so UIKit delivers touches at the display's rate and a frame never waits for a
     /// paused link to resume. Also counts the vsyncs in a row with nothing to draw.
@@ -134,14 +137,23 @@ impl DisplayLink {
             _target: target,
             run: Cell::new(None),
             last: Cell::new(0.0),
+            target: Cell::new(0.0),
             policy: Cell::new(VsyncPolicy::default()),
         }
     }
 
-    pub(crate) fn tick(&self, timestamp: f64) {
+    pub(crate) fn tick(&self, timestamp: f64, target: f64) {
         let (first, ticks) = self.run.get().unwrap_or((timestamp, 0));
         self.run.set(Some((first, ticks + 1)));
         self.last.set(timestamp);
+        self.target.set(target);
+    }
+
+    /// When the frame drawn now reaches the screen; `None` once that time has passed, as when no
+    /// vsync was behind it.
+    pub(crate) fn frame_time(&self) -> Option<Instant> {
+        // `Instant` and Core Animation count the same clock.
+        Some(Instant::now() + vsync_policy::until_shown(self.target.get(), media_time())?)
     }
 
     /// A vsync passed with nothing to draw; pauses the link unless it should keep running.

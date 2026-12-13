@@ -106,6 +106,12 @@ pub trait WindowExtIOS {
     /// [`contentScaleFactor`]: https://developer.apple.com/documentation/uikit/uiview/1622657-contentscalefactor?language=objc
     fn set_scale_factor(&self, scale_factor: f64);
 
+    /// The time to place what moves for in the current redraw: when its frame reaches the screen
+    /// (`targetTimestamp` of the display link). These are a refresh apart, while redraws begin up
+    /// to a few milliseconds after their vsync. `None` when that time has passed, as when no vsync
+    /// was behind the redraw.
+    fn frame_time(&self) -> Option<std::time::Instant>;
+
     /// Sets the valid orientations for the [`Window`].
     ///
     /// The default value is [`ValidOrientations::LandscapeAndPortrait`].
@@ -198,6 +204,11 @@ impl WindowExtIOS for Window {
     #[inline]
     fn set_scale_factor(&self, scale_factor: f64) {
         self.window.maybe_queue_on_main(move |w| w.set_scale_factor(scale_factor))
+    }
+
+    #[inline]
+    fn frame_time(&self) -> Option<std::time::Instant> {
+        self.window.maybe_wait_on_main(|w| w.frame_time())
     }
 
     #[inline]
