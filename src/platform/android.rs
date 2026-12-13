@@ -105,6 +105,26 @@ pub fn set_fast_while_touched(allowed: bool) {
     let _ = allowed;
 }
 
+/// Places a moving finger where it was 5 ms before the vsync of each frame, as Android does for
+/// its own views, instead of wherever its newest move has it when the frame begins. What follows
+/// the finger then moves evenly, for up to a few milliseconds more delay. Off by default.
+///
+/// While on, and while the app answers moves by asking for redraws, [`WindowEvent::Touch`] moves
+/// come once a frame, right before its [`WindowEvent::RedrawRequested`]. Turn it off while the app
+/// needs each move as soon as the panel reads it, such as to draw ink or to send it elsewhere.
+///
+/// It is for an activity whose view asks for unbuffered input (`View.requestUnbufferedDispatch`);
+/// Android resamples the moves itself otherwise.
+///
+/// [`WindowEvent::Touch`]: crate::event::WindowEvent::Touch
+/// [`WindowEvent::RedrawRequested`]: crate::event::WindowEvent::RedrawRequested
+pub fn set_touch_resampling(on: bool) {
+    #[cfg(android_platform)]
+    crate::platform_impl::TOUCH_RESAMPLING.store(on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(android_platform))]
+    let _ = on;
+}
+
 /// Additional methods on [`Window`] that are specific to Android.
 pub trait WindowExtAndroid {
     fn content_rect(&self) -> Rect;

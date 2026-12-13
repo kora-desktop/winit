@@ -19,6 +19,10 @@ mod android_fast;
 #[cfg(any(android_platform, test))]
 #[path = "android/reopen.rs"]
 mod android_reopen;
+// Where a moving finger is in each frame; its tests run on any host.
+#[cfg(any(android_platform, test))]
+#[path = "android/resample.rs"]
+mod android_resample;
 #[cfg(ios_platform)]
 mod ios;
 // Where the app draws its text, for UIKit's selection; its tests run on any host.
