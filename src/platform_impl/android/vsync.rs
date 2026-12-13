@@ -42,6 +42,7 @@ use jni::{jni_sig, jni_str, JavaVM};
 use ndk::looper::{ForeignLooper, ThreadLooper};
 use ndk::native_window::NativeWindow;
 
+use super::hint::Hints;
 use super::{refresh_rate, SharedFlagSetter};
 use crate::platform_impl::android_fast::{Follow, Touched};
 use crate::platform_impl::android_pacer::{near_period, Asked, DrawNow, Gaps, Pacer, Slots, Vsync};
@@ -179,6 +180,8 @@ struct Shared {
     touched: Mutex<Touched>,
     surface: Mutex<Surface>,
     app: AndroidApp,
+    hints: Option<Hints>,
+    vsync_time: bool,
 }
 
 /// The surface the app draws to, and the frame rate it asks for.
@@ -248,6 +251,11 @@ impl VsyncHandle {
             touched: Mutex::new(Touched::new()),
             surface: Mutex::new(Surface::default()),
             app: app.clone(),
+            hints: system_property(c"debug.winit.hint")
+                .and_then(|us| us.parse::<i64>().ok())
+                .filter(|us| *us > 0)
+                .and_then(|us| Hints::load(us * 1000)),
+            vsync_time: system_property(c"debug.winit.frametime").as_deref() != Some("0"),
         });
         let (sender, receiver) = mpsc::sync_channel(1);
         let thread_shared = shared.clone();
@@ -277,6 +285,9 @@ impl VsyncHandle {
     /// vsync redraws begin.
     pub(crate) fn redraw_began(&self) {
         self.shared.pacer.redraw_began(monotonic_nanos());
+        if let Some(hints) = &self.shared.hints {
+            hints.began(monotonic_nanos());
+        }
         let vsync = self.shared.last_vsync.load(Ordering::Acquire);
         if vsync == 0 || !self.shared.pacer.running() {
             return;
@@ -296,10 +307,16 @@ impl VsyncHandle {
     /// Notes that the app queued a frame now, on any thread.
     pub(crate) fn frame_queued(&self) {
         self.shared.pacer.presented(monotonic_nanos());
+        if let Some(hints) = &self.shared.hints {
+            hints.queued(monotonic_nanos());
+        }
     }
 
     /// The vsync of the redraw last let through; `None` when no vsync was behind it.
     pub(crate) fn frame_time(&self) -> Option<Instant> {
+        if !self.shared.vsync_time {
+            return None;
+        }
         match self.shared.last_vsync.load(Ordering::Acquire) {
             0 => None,
             // `Instant` reads `CLOCK_MONOTONIC` too, but cannot be made from its nanoseconds.

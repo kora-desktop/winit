@@ -33,6 +33,7 @@ use crate::window::{
 mod insets;
 mod keycodes;
 mod refresh_rate;
+mod hint;
 mod vsync;
 
 use vsync::VsyncHandle;
