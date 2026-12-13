@@ -62,6 +62,8 @@ changelog entry.
 
 ### Fixed
 
+- On Android, a tap in a focused text field brings the soft keyboard back after Back, a gesture
+  or another app hid it.
 - On macOS, fix crash on macOS 26 by using objc2's `relax-sign-encoding` feature.
 - On Wayland, keep one drag-and-drop data device and one text input per seat when a
   mouse or keyboard is unplugged and plugged back in, and cancel the touches still down

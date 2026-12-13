@@ -15,6 +15,10 @@ mod android_pacer;
 #[cfg(any(android_platform, test))]
 #[path = "android/fast.rs"]
 mod android_fast;
+// When a tap brings the soft keyboard back; its tests run on any host.
+#[cfg(any(android_platform, test))]
+#[path = "android/reopen.rs"]
+mod android_reopen;
 #[cfg(ios_platform)]
 mod ios;
 // Where the app draws its text, for UIKit's selection; its tests run on any host.
