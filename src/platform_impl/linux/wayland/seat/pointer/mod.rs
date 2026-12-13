@@ -63,6 +63,8 @@ impl PointerHandler for WinitState {
         let device_id = crate::event::DeviceId(crate::platform_impl::DeviceId::Wayland(DeviceId));
 
         for event in events {
+            let scroll_phase =
+                themed_pointer.pointer().winit_data().inner.lock().unwrap().follow(&event.kind);
             let surface = &event.surface;
 
             // The parent surface.
@@ -229,20 +231,10 @@ impl PointerHandler for WinitState {
                     );
                 },
                 PointerEventKind::Axis { horizontal, vertical, source, .. } => {
-                    let mut pointer_data = pointer.winit_data().inner.lock().unwrap();
-                    let phase = scroll_phase(pointer_data.phase, &horizontal, &vertical, source);
-
-                    // Only fingers have a scroll under way, so one after a wheel starts anew.
-                    pointer_data.phase = if has_phases(&horizontal, &vertical, source) {
-                        phase
-                    } else {
-                        TouchPhase::Ended
-                    };
-
                     let delta = scroll_delta(&horizontal, &vertical, source, scale_factor);
 
                     self.events_sink.push_window_event(
-                        WindowEvent::MouseWheel { device_id, delta, phase },
+                        WindowEvent::MouseWheel { device_id, delta, phase: scroll_phase },
                         window_id,
                     )
                 },
@@ -452,6 +444,32 @@ pub struct WinitPointerDataInner {
 
     /// Current axis phase.
     phase: TouchPhase,
+}
+
+impl WinitPointerDataInner {
+    /// Follows the scroll of fingers through every pointer event, and returns the phase of one
+    /// that scrolls.
+    fn follow(&mut self, event: &PointerEventKind) -> TouchPhase {
+        match event {
+            PointerEventKind::Axis { horizontal, vertical, source, .. } => {
+                let phase = scroll_phase(self.phase, horizontal, vertical, *source);
+
+                // Only fingers have a scroll under way, so one after a wheel starts anew.
+                self.phase = if has_phases(horizontal, vertical, *source) {
+                    phase
+                } else {
+                    TouchPhase::Ended
+                };
+                phase
+            },
+            // The next surface gets the end.
+            PointerEventKind::Leave { .. } => {
+                self.phase = TouchPhase::Ended;
+                self.phase
+            },
+            _ => self.phase,
+        }
+    }
 }
 
 impl Drop for WinitPointerDataInner {
@@ -692,6 +710,31 @@ mod tests {
         let stop = AxisScroll { stop: true, ..AxisScroll::default() };
         let ended = scroll_phase(TouchPhase::Moved, &none, &stop, Some(AxisSource::Finger));
         assert_eq!(ended, TouchPhase::Ended);
+    }
+
+    #[test]
+    fn a_swipe_begins_anew_after_the_pointer_left() {
+        let axis = |source, stop| PointerEventKind::Axis {
+            time: 0,
+            horizontal: AxisScroll::default(),
+            vertical: AxisScroll { absolute: if stop { 0.0 } else { 4.0 }, discrete: 0, stop },
+            source: Some(source),
+        };
+        let swipe = axis(AxisSource::Finger, false);
+        let mut pointer = WinitPointerDataInner::default();
+
+        assert_eq!(pointer.follow(&swipe), TouchPhase::Started);
+        let _ = pointer.follow(&PointerEventKind::Motion { time: 0 });
+        assert_eq!(pointer.follow(&swipe), TouchPhase::Moved);
+        // Another app's window gets the end.
+        let _ = pointer.follow(&PointerEventKind::Leave { serial: 0 });
+        let _ = pointer.follow(&PointerEventKind::Enter { serial: 0 });
+        assert_eq!(pointer.follow(&swipe), TouchPhase::Started);
+        assert_eq!(pointer.follow(&axis(AxisSource::Finger, true)), TouchPhase::Ended);
+
+        // A wheel's is no swipe under way.
+        assert_eq!(pointer.follow(&axis(AxisSource::Wheel, false)), TouchPhase::Moved);
+        assert_eq!(pointer.follow(&swipe), TouchPhase::Started);
     }
 
     fn pixels(y: f64) -> MouseScrollDelta {
