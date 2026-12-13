@@ -8,36 +8,62 @@ use jni::{jni_sig, jni_str, Env, JavaVM};
 use crate::platform::android::Insets;
 
 pub(crate) fn read(app: &AndroidApp) -> Option<Insets> {
+    with_activity(app, query)
+}
+
+/// Whether the soft keyboard is on screen. Before Android 11 the system does not say, which
+/// counts as hidden: showing a keyboard that is already there changes nothing to see.
+pub(crate) fn keyboard_shown(app: &AndroidApp) -> bool {
+    with_activity(app, |env, activity, sdk| {
+        let insets = root_insets(env, activity)?;
+        if sdk < 30 || insets.is_null() {
+            return Ok(false);
+        }
+        let types = jni_str!("android/view/WindowInsets$Type");
+        let ime = env.call_static_method(types, jni_str!("ime"), jni_sig!("()I"), &[])?.i()?;
+        env.call_method(&insets, jni_str!("isVisible"), jni_sig!("(I)Z"), &[JValue::Int(ime)])?.z()
+    })
+    .unwrap_or(false)
+}
+
+fn with_activity<R>(
+    app: &AndroidApp,
+    ask: impl FnOnce(&mut Env<'_>, &JObject<'_>, i32) -> Result<R>,
+) -> Option<R> {
     // SAFETY: android-activity keeps the VM alive while `app` exists.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity = app.activity_as_ptr() as jni::sys::jobject;
     let sdk = app.config().sdk_version();
 
     // A Java exception comes back as an error, already caught.
-    vm.attach_current_thread(|env| -> Result<Insets> {
+    vm.attach_current_thread(|env| -> Result<R> {
         // SAFETY: a global reference android-activity owns and keeps alive with `app`; a cast
         // never deletes it.
         let activity = unsafe { env.as_cast_raw::<JObject<'_>>(&activity)? };
-        query(env, &activity, sdk)
+        ask(env, &activity, sdk)
     })
     .ok()
 }
 
-fn query(env: &mut Env<'_>, activity: &JObject<'_>, sdk: i32) -> Result<Insets> {
+/// The window's insets, null before its first layout.
+fn root_insets<'a>(env: &mut Env<'a>, activity: &JObject<'_>) -> Result<JObject<'a>> {
     let window = env
         .call_method(activity, jni_str!("getWindow"), jni_sig!("()Landroid/view/Window;"), &[])?
         .l()?;
     let decor = env
         .call_method(&window, jni_str!("getDecorView"), jni_sig!("()Landroid/view/View;"), &[])?
         .l()?;
-    let insets = env
-        .call_method(
-            &decor,
-            jni_str!("getRootWindowInsets"),
-            jni_sig!("()Landroid/view/WindowInsets;"),
-            &[],
-        )?
-        .l()?;
+    env.call_method(
+        &decor,
+        jni_str!("getRootWindowInsets"),
+        jni_sig!("()Landroid/view/WindowInsets;"),
+        &[],
+    )?
+    .l()
+}
+
+fn query(env: &mut Env<'_>, activity: &JObject<'_>, sdk: i32) -> Result<Insets> {
+    let insets = root_insets(env, activity)?;
     if insets.is_null() {
         return Ok(Insets::default());
     }

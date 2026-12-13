@@ -7,8 +7,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use android_activity::input::{
-    ImeOptions, InputEvent, InputType, KeyAction, Keycode, MotionAction, TextInputAction,
-    TextInputState, TextSpan,
+    ImeOptions, InputEvent, InputType, KeyAction, Keycode, MotionAction, MotionEvent,
+    TextInputAction, TextInputState, TextSpan,
 };
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
@@ -23,6 +23,7 @@ use crate::event::{self, Force, InnerSizeWriter, StartCause};
 use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
 use crate::keyboard::{Key, KeyLocation, NamedKey};
 use crate::platform::pump_events::PumpStatus;
+use crate::platform_impl::android_reopen::{ReopenOnTap, SLOP};
 use crate::platform_impl::{ime_text as ime, Fullscreen};
 use crate::window::{
     self, CursorGrabMode, CustomCursor, CustomCursorSource, ImePurpose, ResizeDirection, Theme,
@@ -45,6 +46,8 @@ pub(crate) use crate::icon::NoIcon as PlatformIcon;
 static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 /// Set while the app takes no text input; the soft keyboard's text events are dropped then.
 static IME_DISABLED: AtomicBool = AtomicBool::new(false);
+/// Set while the app asks for the soft keyboard, whether or not it is on screen.
+static KEYBOARD_WANTED: AtomicBool = AtomicBool::new(false);
 /// Counts the times the window cleared the soft keyboard's text.
 static IME_RESETS: AtomicUsize = AtomicUsize::new(0);
 /// The soft keyboard's text against the app's; the window reads it when the app's text changes.
@@ -168,6 +171,7 @@ pub struct EventLoop<T: 'static> {
     cause: StartCause,
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
+    reopen_on_tap: ReopenOnTap,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -231,6 +235,7 @@ impl<T: 'static> EventLoop<T> {
             cause: StartCause::Init,
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
+            reopen_on_tap: ReopenOnTap::default(),
         })
     }
 
@@ -409,11 +414,18 @@ impl<T: 'static> EventLoop<T> {
                 if let Some(vsync) = &self.vsync {
                     vsync.redraw_ended();
                 }
+                if self.reopen_on_tap.drawn() && KEYBOARD_WANTED.load(Ordering::Relaxed) {
+                    self.android_app.show_soft_input(false);
+                }
             }
         }
 
         // This is always the last event we dispatch before poll again
         callback(event::Event::AboutToWait, self.window_target());
+
+        if self.reopen_on_tap.handled() {
+            self.window_target.p.redraw_requester.request_redraw();
+        }
 
         self.pending_redraw = pending_redraw;
         self.pending_resize = resized;
@@ -441,6 +453,8 @@ impl<T: 'static> EventLoop<T> {
                         _ => {},
                     }
                 }
+
+                self.follow_tap(android_app, motion_event);
 
                 let phase = match motion_event.action() {
                     MotionAction::Down | MotionAction::PointerDown => {
@@ -559,6 +573,22 @@ impl<T: 'static> EventLoop<T> {
         }
 
         input_status
+    }
+
+    /// Tells a tap from the other touches, for [`ReopenOnTap`].
+    fn follow_tap(&mut self, app: &AndroidApp, motion: &MotionEvent<'_>) {
+        let finger = motion.pointer_at_index(0);
+        match motion.action() {
+            MotionAction::Down => self.reopen_on_tap.down(finger.x(), finger.y()),
+            MotionAction::Move => {
+                let slop = SLOP * app.config().density().unwrap_or(160) as f32 / 160.0;
+                self.reopen_on_tap.moved(finger.x(), finger.y(), slop);
+            },
+            MotionAction::Up => self
+                .reopen_on_tap
+                .lifted(|| KEYBOARD_WANTED.load(Ordering::Relaxed) && !insets::keyboard_shown(app)),
+            _ => self.reopen_on_tap.lost(),
+        }
     }
 
     /// Forgets the soft keyboard's text if the window cleared it since.
@@ -1039,6 +1069,7 @@ impl Window {
     pub fn set_ime_allowed(&self, allowed: bool) {
         // Explicit flags: an implicit hide leaves a keyboard the user opened on screen.
         IME_DISABLED.store(!allowed, Ordering::Relaxed);
+        KEYBOARD_WANTED.store(allowed, Ordering::Relaxed);
         if allowed {
             self.app.show_soft_input(false);
         } else {
