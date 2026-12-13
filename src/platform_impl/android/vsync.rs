@@ -34,7 +34,7 @@ use std::ffi::{c_void, CStr};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use android_activity::{AndroidApp, AndroidAppWaker};
 use jni::objects::JObject;
@@ -296,6 +296,18 @@ impl VsyncHandle {
     /// Notes that the app queued a frame now, on any thread.
     pub(crate) fn frame_queued(&self) {
         self.shared.pacer.presented(monotonic_nanos());
+    }
+
+    /// The vsync of the redraw last let through; `None` when no vsync was behind it.
+    pub(crate) fn frame_time(&self) -> Option<Instant> {
+        match self.shared.last_vsync.load(Ordering::Acquire) {
+            0 => None,
+            // `Instant` reads `CLOCK_MONOTONIC` too, but cannot be made from its nanoseconds.
+            vsync => {
+                let ago = (monotonic_nanos() - vsync).max(0) as u64;
+                Instant::now().checked_sub(Duration::from_nanos(ago))
+            },
+        }
     }
 
     /// The first finger came down, or the last one lifted.
