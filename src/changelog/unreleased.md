@@ -74,3 +74,5 @@ changelog entry.
 - On Wayland, a drag started without an icon no longer shows a solid white square: it
   has no icon, as `wl_data_device.start_drag` allows.
 - On iOS, update the safe area when the screen turns, in an app that adopts the UIScene lifecycle.
+- On Wayland, a scroll of a pointing stick is `TouchPhase::Moved` throughout, as a wheel's is, and
+  a touchpad's that follows a wheel's begins with `TouchPhase::Started`.
