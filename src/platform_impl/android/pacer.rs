@@ -84,6 +84,12 @@ pub(crate) fn near_period(period: i64, gap: i64) -> bool {
     period.abs_diff(gap) <= period as u64 / 8
 }
 
+/// The first vsync after `now`, from the vsync `seen` last and the `period` after it; `None` when
+/// either is not known. A frame drawn at once stands for that vsync's frame.
+pub(crate) fn next_vsync(seen: i64, period: i64, now: i64) -> Option<i64> {
+    (seen > 0 && period > 0).then(|| seen + ((now - seen).max(0) / period + 1) * period)
+}
+
 /// The gaps between vsync callbacks, against the period of a latch estimate.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Gaps {
@@ -519,6 +525,15 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn a_frame_drawn_at_once_stands_for_the_next_vsync() {
+        assert_eq!(next_vsync(100, 8, 101), Some(108));
+        assert_eq!(next_vsync(100, 8, 100), Some(108));
+        assert_eq!(next_vsync(100, 8, 125), Some(132), "vsyncs that came while resting");
+        assert_eq!(next_vsync(0, 8, 125), None);
+        assert_eq!(next_vsync(100, 0, 125), None);
+    }
 
     #[test]
     fn first_request_starts_vsyncs_and_later_ones_do_not() {

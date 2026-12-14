@@ -114,15 +114,34 @@ pub fn set_fast_while_touched(allowed: bool) {
 /// needs each move as soon as the panel reads it, such as to draw ink or to send it elsewhere.
 ///
 /// It is for an activity whose view asks for unbuffered input (`View.requestUnbufferedDispatch`);
-/// Android resamples the moves itself otherwise.
+/// Android resamples the moves itself otherwise. A speed read from these moves takes their times
+/// from [`touch_time`].
+///
+/// For comparing, `setprop debug.winit.resample 0` keeps it off, and `1` turns it on in an app
+/// that does not call this, both read at start.
 ///
 /// [`WindowEvent::Touch`]: crate::event::WindowEvent::Touch
 /// [`WindowEvent::RedrawRequested`]: crate::event::WindowEvent::RedrawRequested
 pub fn set_touch_resampling(on: bool) {
     #[cfg(android_platform)]
-    crate::platform_impl::TOUCH_RESAMPLING.store(on, std::sync::atomic::Ordering::Relaxed);
+    crate::platform_impl::set_touch_resampling(on);
     #[cfg(not(android_platform))]
     let _ = on;
+}
+
+/// While touch resampling is on, the time the place of the fingers in the newest
+/// [`WindowEvent::Touch`] stands for; `None` while it is off.
+///
+/// A move placed for a frame comes once a frame, a few milliseconds after its time, and one that
+/// comes as the finger lifts or another one touches comes at once: a speed read from when the app
+/// hears of them is wrong by as much.
+///
+/// [`WindowEvent::Touch`]: crate::event::WindowEvent::Touch
+pub fn touch_time() -> Option<std::time::Instant> {
+    #[cfg(android_platform)]
+    return crate::platform_impl::touch_time();
+    #[cfg(not(android_platform))]
+    None
 }
 
 /// Additional methods on [`Window`] that are specific to Android.

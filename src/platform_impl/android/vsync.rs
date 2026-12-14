@@ -44,7 +44,9 @@ use ndk::native_window::NativeWindow;
 
 use super::{refresh_rate, SharedFlagSetter};
 use crate::platform_impl::android_fast::{Follow, Touched};
-use crate::platform_impl::android_pacer::{near_period, Asked, DrawNow, Gaps, Pacer, Slots, Vsync};
+use crate::platform_impl::android_pacer::{
+    near_period, next_vsync, Asked, DrawNow, Gaps, Pacer, Slots, Vsync,
+};
 
 macro_rules! debug {
     ($($arg:tt)*) => {
@@ -184,6 +186,12 @@ struct Shared {
     last_vsync: AtomicI64,
     /// The app asked for a redraw since it last heard that a finger moved.
     asked: AtomicBool,
+    /// The last vsync callback, and the time since the one before it, for the vsync a frame
+    /// drawn at once stands for.
+    seen_vsync: AtomicI64,
+    seen_period: AtomicI64,
+    /// The vsync whose frame the redraw drawn at once stands for; 0 when not known.
+    ahead_vsync: AtomicI64,
     /// The next vsync logs how the latches are known: the window has a new surface.
     tell: AtomicBool,
     /// How long after its vsync each redraw began, in microseconds, for the log.
@@ -256,6 +264,9 @@ impl VsyncHandle {
             main: app.create_waker(),
             last_vsync: AtomicI64::new(0),
             asked: AtomicBool::new(false),
+            seen_vsync: AtomicI64::new(0),
+            seen_period: AtomicI64::new(0),
+            ahead_vsync: AtomicI64::new(0),
             tell: AtomicBool::new(true),
             lags: Mutex::new(Vec::new()),
             touched: Mutex::new(Touched::new()),
@@ -284,6 +295,12 @@ impl VsyncHandle {
             Asked::DrawNow => {
                 // No vsync is behind this frame, so its lag is not logged.
                 self.shared.last_vsync.store(0, Ordering::Release);
+                let ahead = next_vsync(
+                    self.shared.seen_vsync.load(Ordering::Acquire),
+                    self.shared.seen_period.load(Ordering::Acquire),
+                    monotonic_nanos(),
+                );
+                self.shared.ahead_vsync.store(ahead.unwrap_or(0), Ordering::Release);
                 self.shared.redraw.set();
                 self.shared.main.wake();
                 self.looper.wake();
@@ -330,9 +347,13 @@ impl VsyncHandle {
         }
     }
 
-    /// The vsync of the redraw last let through, in `CLOCK_MONOTONIC` nanoseconds.
+    /// The vsync of the redraw last let through, in `CLOCK_MONOTONIC` nanoseconds, or for a
+    /// redraw drawn at once, the vsync it stands for.
     pub(crate) fn frame_nanos(&self) -> Option<i64> {
-        Some(self.shared.last_vsync.load(Ordering::Acquire)).filter(|vsync| *vsync != 0)
+        [&self.shared.last_vsync, &self.shared.ahead_vsync]
+            .into_iter()
+            .map(|vsync| vsync.load(Ordering::Acquire))
+            .find(|vsync| *vsync != 0)
     }
 
     /// The app is about to hear that a finger moved.
@@ -634,6 +655,14 @@ impl Context {
 
     fn vsync(&self, at: i64, slots: Option<Slots>) {
         self.posted.set(false);
+        let before = self.shared.seen_vsync.swap(at, Ordering::AcqRel);
+        // The display's period where it tells it; a rest leaves a gap of many.
+        let period = Some(self.period.get())
+            .filter(|period| *period > 0)
+            .or(Some(at - before).filter(|gap| before > 0 && (1..50_000_000).contains(gap)));
+        if let Some(period) = period {
+            self.shared.seen_period.store(period, Ordering::Release);
+        }
         if self.shared.tell.swap(false, Ordering::AcqRel) {
             info!("the first redraw after a rest: {}", self.path.borrow());
         }
@@ -816,7 +845,7 @@ unsafe extern "C" fn on_refresh_rate(period_nanos: i64, data: *mut c_void) {
 }
 
 /// The clock of the choreographer's frame times.
-fn monotonic_nanos() -> i64 {
+pub(crate) fn monotonic_nanos() -> i64 {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
     // `time_t` is 32 bits on armv7.

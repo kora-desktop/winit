@@ -46,6 +46,19 @@ impl Sample {
     }
 }
 
+/// Whether a motion event's source is a touch screen. A screen that also takes a pen adds the
+/// stylus bit to every event, fingers' too.
+pub(crate) fn is_touchscreen(source: u32) -> bool {
+    const TOUCHSCREEN: u32 = 0x1002;
+    source & TOUCHSCREEN == TOUCHSCREEN
+}
+
+/// Whether moves are placed for frames: `debug.winit.resample` (`forced`) of `0` turns it off for
+/// comparing, and `1` turns it on where the app did not say.
+pub(crate) fn resampling(forced: Option<bool>, app: Option<bool>) -> bool {
+    forced != Some(false) && app.or(forced).unwrap_or(false)
+}
+
 /// The moves of the fingers on the screen, and which of them the app has heard of.
 #[derive(Debug, Default)]
 pub(crate) struct Resampler {
@@ -53,6 +66,10 @@ pub(crate) struct Resampler {
     samples: VecDeque<Sample>,
     /// The time the app knows the fingers' place for.
     told: i64,
+    /// Where the app was last told the fingers are.
+    shown: Vec<Finger>,
+    /// No move was told since the fingers came down or one left.
+    starting: bool,
 }
 
 impl Resampler {
@@ -61,21 +78,39 @@ impl Resampler {
     pub(crate) fn restart(&mut self, down: Option<Sample>) {
         self.samples.clear();
         self.told = down.as_ref().map_or(0, |down| down.time);
+        self.shown = down.as_ref().map_or_else(Vec::new, |down| down.fingers.clone());
+        self.starting = true;
         self.samples.extend(down);
     }
 
-    /// The fingers moved. Returns the move when the app is to hear it now; with `hold`, a frame
-    /// is coming and [`Resampler::frame`] tells it then.
-    pub(crate) fn moved(&mut self, sample: Sample, hold: bool) -> Option<Sample> {
+    /// The fingers moved. Returns the move when the app is to hear it now; otherwise a frame is
+    /// to be asked for, and [`Resampler::frame`] tells it then. `answered` is whether frames are
+    /// drawn and the app answers moves by asking for them.
+    ///
+    /// The first move is held too, as told at once it is newer than what the frames after it
+    /// show, and they stand still until the finger's way passes it.
+    pub(crate) fn moved(&mut self, sample: Sample, answered: bool) -> Option<Sample> {
         if self.samples.back().is_some_and(|last| last.device != sample.device) {
             self.restart(None);
         }
         self.samples.push_back(sample);
-        if hold {
+        if answered || self.starting {
             None
         } else {
             self.newest()
         }
+    }
+
+    /// Where a finger lifted at `time` is to be told it lifted: where the app was told it is,
+    /// when that was for a later time, or the finger stood still there since. Android moves a
+    /// lift there too, so the finger never goes back.
+    pub(crate) fn lift_place(&self, lifted: &Finger, time: i64) -> Option<(f32, f32)> {
+        let shown = self.shown.iter().find(|shown| shown.id == lifted.id)?;
+        let still = self.samples.back().is_some_and(|newest| {
+            newest.time <= self.told
+                && newest.fingers.iter().any(|f| f.id == lifted.id && same_place(f, lifted))
+        });
+        (time < self.told || still).then_some((shown.x, shown.y))
     }
 
     /// Whether the app has not heard of the newest move.
@@ -113,7 +148,29 @@ impl Resampler {
         } else {
             to.clone()
         };
+        let place = self.keep_still(place);
         self.tell(place)
+    }
+
+    /// A finger whose last two moves have one place stays where the app was told it is, when
+    /// that was carried on past them, as Android keeps it: it would go back otherwise.
+    fn keep_still(&self, mut place: Sample) -> Sample {
+        let mut last_two = self.samples.iter().rev().take(2);
+        let (Some(newest), Some(before)) = (last_two.next(), last_two.next()) else {
+            return place;
+        };
+        if self.told <= before.time {
+            return place;
+        }
+        let at = |sample: &Sample, id| sample.fingers.iter().find(|f| f.id == id).copied();
+        for finger in &mut place.fingers {
+            let id = finger.id;
+            let still = at(newest, id).zip(at(before, id)).is_some_and(|(a, b)| same_place(&a, &b));
+            if let Some(shown) = self.shown.iter().find(|shown| shown.id == id).filter(|_| still) {
+                (finger.x, finger.y) = (shown.x, shown.y);
+            }
+        }
+        place
     }
 
     fn tell(&mut self, sample: Sample) -> Option<Sample> {
@@ -121,11 +178,17 @@ impl Resampler {
             return None;
         }
         self.told = sample.time;
+        self.shown.clone_from(&sample.fingers);
+        self.starting = false;
         while self.samples.len() > 2 && self.samples[1].time <= self.told {
             self.samples.pop_front();
         }
         Some(sample)
     }
+}
+
+fn same_place(a: &Finger, b: &Finger) -> bool {
+    a.x == b.x && a.y == b.y
 }
 
 #[cfg(test)]
@@ -261,7 +324,8 @@ mod tests {
         let mut last = None;
         for &(vsync, taken) in frames {
             while let Some((read, _)) = moves.next_if(|(_, heard)| *heard <= taken) {
-                assert_eq!(resampler.moved(at(read * MS), true), None);
+                // No frames are drawn before the first: the moves until then wait for it too.
+                assert_eq!(resampler.moved(at(read * MS), last.is_some()), None);
             }
             let before = shown;
             shown = y(place(&mut resampler, vsync * 1000)).unwrap_or(before);
@@ -309,10 +373,24 @@ mod tests {
     }
 
     #[test]
+    fn the_first_move_waits_for_its_frame() {
+        // Told at once, it would be newer than the next frame's place, which then shows no move.
+        let mut finger = Resampler::default();
+        finger.restart(Some(at(0)));
+        assert_eq!(finger.moved(at(8 * MS), false), None);
+        assert!(finger.holds());
+        assert_eq!(y(finger.frame(9 * MS)), Some(4.0));
+        let _ = finger.moved(at(16 * MS), true);
+        assert_eq!(y(finger.frame(17 * MS)), Some(12.0), "as far as the finger went meanwhile");
+    }
+
+    #[test]
     fn a_move_with_no_frame_coming_is_told_at_once() {
         let mut finger = Resampler::default();
         finger.restart(Some(at(0)));
-        assert_eq!(finger.moved(at(8 * MS), false), Some(at(8 * MS)));
+        let _ = finger.moved(at(8 * MS), false);
+        let _ = finger.frame(13 * MS);
+        assert_eq!(finger.moved(at(16 * MS), false), Some(at(16 * MS)));
         assert!(!finger.holds());
         assert_eq!(finger.newest(), None);
     }
@@ -321,13 +399,67 @@ mod tests {
     fn a_frame_never_takes_the_finger_back() {
         let mut finger = Resampler::default();
         finger.restart(Some(at(0)));
-        let _ = finger.moved(at(8 * MS), false);
-        assert_eq!(finger.moved(at(16 * MS), true), None);
-        assert_eq!(finger.frame(12 * MS), None, "the app already knows a later place");
+        let _ = finger.moved(at(8 * MS), true);
+        let _ = finger.frame(13 * MS);
+        let _ = finger.moved(at(16 * MS), false);
+        assert_eq!(finger.moved(at(24 * MS), true), None);
+        assert_eq!(finger.frame(20 * MS), None, "the app already knows a later place");
         assert!(finger.holds());
-        assert_eq!(y(finger.frame(20 * MS)), Some(15.0));
-        assert_eq!(finger.frame(20 * MS), None, "the same frame again");
-        assert_eq!(y(finger.newest()), Some(16.0), "a lift tells the rest");
+        assert_eq!(y(finger.frame(28 * MS)), Some(23.0));
+        assert_eq!(finger.frame(28 * MS), None, "the same frame again");
+        assert_eq!(y(finger.newest()), Some(24.0), "a lift tells the rest");
+    }
+
+    #[test]
+    fn a_finger_that_stops_stays_where_it_was_shown() {
+        let mut finger = Resampler::default();
+        finger.restart(Some(at(0)));
+        let _ = finger.moved(at(8 * MS), true);
+        assert_eq!(y(finger.frame(17 * MS)), Some(12.0), "carried on");
+        let _ = finger.moved(Sample { time: 16 * MS, ..at(8 * MS) }, true);
+        assert_eq!(y(finger.frame(25 * MS)), Some(12.0), "stopped at 8: not taken back");
+    }
+
+    #[test]
+    fn a_finger_shown_behind_where_it_stopped_catches_up() {
+        let mut finger = Resampler::default();
+        finger.restart(Some(at(0)));
+        let _ = finger.moved(at(8 * MS), true);
+        assert_eq!(y(finger.frame(11 * MS)), Some(6.0));
+        let _ = finger.moved(Sample { time: 16 * MS, ..at(8 * MS) }, true);
+        assert_eq!(y(finger.frame(19 * MS)), Some(8.0));
+    }
+
+    #[test]
+    fn a_lift_is_told_where_the_finger_was_shown() {
+        let mut finger = Resampler::default();
+        finger.restart(Some(at(0)));
+        let _ = finger.moved(at(8 * MS), true);
+        let _ = finger.frame(17 * MS);
+        let lifted = Finger { id: 0, x: 0.0, y: 10.0, pressure: 1.0 };
+        assert_eq!(finger.lift_place(&lifted, 10 * MS), Some((0.0, 12.0)), "shown for later");
+        let still = Finger { y: 8.0, ..lifted };
+        assert_eq!(finger.lift_place(&still, 14 * MS), Some((0.0, 12.0)), "stood still since");
+        let on = Finger { y: 14.0, ..lifted };
+        assert_eq!(finger.lift_place(&on, 14 * MS), None, "moved on");
+    }
+
+    #[test]
+    fn a_screen_that_takes_a_pen_is_a_touch_screen() {
+        assert!(is_touchscreen(0x1002));
+        assert!(is_touchscreen(0x5002), "with the stylus bit");
+        assert!(!is_touchscreen(0x4002), "a stylus");
+        assert!(!is_touchscreen(0x2002), "a mouse");
+        assert!(!is_touchscreen(0x10_0008), "a touchpad");
+    }
+
+    #[test]
+    fn the_debug_switch_never_turns_on_what_the_app_turned_off() {
+        assert!(!resampling(Some(true), Some(false)));
+        assert!(!resampling(Some(false), Some(true)));
+        assert!(resampling(Some(true), None));
+        assert!(resampling(None, Some(true)));
+        assert!(!resampling(None, None));
     }
 
     #[test]
