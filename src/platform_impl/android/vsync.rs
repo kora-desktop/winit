@@ -295,12 +295,15 @@ impl VsyncHandle {
             Asked::DrawNow => {
                 // No vsync is behind this frame, so its lag is not logged.
                 self.shared.last_vsync.store(0, Ordering::Release);
-                let ahead = drawn_vsync(
-                    self.shared.seen_vsync.load(Ordering::Acquire),
-                    self.shared.seen_period.load(Ordering::Acquire),
-                    monotonic_nanos(),
-                    self.shared.pacer.drew_ahead(),
-                );
+                let now = monotonic_nanos();
+                let ahead = self.shared.pacer.reached_vsync(now).or_else(|| {
+                    drawn_vsync(
+                        self.shared.seen_vsync.load(Ordering::Acquire),
+                        self.shared.seen_period.load(Ordering::Acquire),
+                        now,
+                        self.shared.pacer.drew_ahead(),
+                    )
+                });
                 self.shared.ahead_vsync.store(ahead.unwrap_or(0), Ordering::Release);
                 self.shared.redraw.set();
                 self.shared.main.wake();
