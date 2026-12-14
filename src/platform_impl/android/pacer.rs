@@ -124,6 +124,11 @@ pub(crate) const ESTIMATED: i64 = 1_500_000;
 const LONGEST_WAIT: u8 = 6;
 /// How many of the last frames' queue times estimate a frame drawn at once.
 const COSTS: usize = 8;
+/// How many frames drawn after a rest must have shown their queue times before they count.
+const FIRSTS: usize = 3;
+/// How many frames a run of drawing after a rest lasts before its first frame counts among
+/// those drawn after a rest: a lone redraw, as for a tap, starts no scroll.
+const RUN: u8 = 8;
 
 /// Sequentially consistent throughout: a request writes `requested` and then reads `running`, the
 /// vsync writes `running` and then reads `requested`, and with weaker orderings both can read the
@@ -176,10 +181,50 @@ struct Frames {
     queue_cost: Option<i64>,
     /// The vsync of `slots`.
     at: i64,
-    /// The queue times of the last [`COSTS`] frames the renderer told of, in a ring.
-    costs: [i64; COSTS],
-    /// How many frames the renderer told of.
+    /// The queue times of the last frames queued within three quarters of a refresh. A phone
+    /// opening a screen queued its frames 6 to 9 ms after they began at 120 Hz, where the first
+    /// frame of a fling after it took 3 to 5 ms: heavy frames say little of a frame drawn at once.
+    light: Costs,
+    /// The queue times of the last first frames of runs drawn after a rest, which took a phone
+    /// up to 2 ms longer than the frames after them.
+    firsts: Costs,
+    /// The vsyncs rested since the last redraw began.
+    rested: bool,
+    /// When the first redraw of the run drawn after the last rest began, until it counts.
+    first: Option<i64>,
+    /// The queue time of that redraw's frame, once the renderer told it.
+    first_cost: Option<i64>,
+    /// How many redraws the run drawn after the last rest has, up to [`RUN`].
+    run: u8,
+}
+
+/// The last [`COSTS`] queue times of some frames, in a ring.
+#[derive(Debug, Clone, Copy)]
+struct Costs {
+    times: [i64; COSTS],
     told: usize,
+}
+
+impl Costs {
+    const fn new() -> Self {
+        Self { times: [0; COSTS], told: 0 }
+    }
+
+    fn push(&mut self, cost: i64) {
+        self.times[self.told % COSTS] = cost;
+        self.told += 1;
+    }
+
+    /// The median, once at least `least` times are told.
+    fn median(&self, least: usize) -> Option<i64> {
+        let mut times = self.times;
+        let times = &mut times[..self.told.min(COSTS)];
+        if times.len() < least.max(1) {
+            return None;
+        }
+        times.sort_unstable();
+        Some(times[times.len() / 2])
+    }
 }
 
 /// No time yet.
@@ -289,18 +334,40 @@ impl Frames {
             },
             None => return,
         };
-        self.queue_cost = Some(presented - began);
-        self.costs[self.told % COSTS] = presented - began;
-        self.told += 1;
+        let cost = presented - began;
+        self.queue_cost = Some(cost);
+        if self.slots.map_or(true, |slots| cost < slots.period * 3 / 4) {
+            self.light.push(cost);
+        }
+        if self.first == Some(began) {
+            self.first_cost = Some(cost);
+        }
     }
 
-    /// How long after its start a frame begun now is queued: the median of the last frames the
-    /// renderer told of, or else as long as the last redraw took.
+    /// How long after its start a frame drawn at once after a rest is queued: the median of the
+    /// last light frames, or at least that of the last first frames after a rest; else as long
+    /// as the last frame or redraw took.
     fn expected_cost(&self) -> i64 {
-        let mut costs = self.costs;
-        let costs = &mut costs[..self.told.min(COSTS)];
-        costs.sort_unstable();
-        costs.get(costs.len() / 2).copied().unwrap_or(self.cost)
+        let steady = self.light.median(1).or(self.queue_cost).unwrap_or(self.cost);
+        self.firsts.median(FIRSTS).map_or(steady, |first| first.max(steady))
+    }
+
+    /// A redraw begins at `time`.
+    fn redraw_began(&mut self, time: i64) {
+        self.began = Some(time);
+        self.queued_now = false;
+        if std::mem::take(&mut self.rested) {
+            self.first = Some(time);
+            self.first_cost = None;
+            self.run = 0;
+        }
+        self.run = self.run.saturating_add(1);
+        if self.run >= RUN {
+            if let Some(cost) = self.first_cost.take() {
+                self.firsts.push(cost);
+                self.first = None;
+            }
+        }
     }
 
     /// Whether the vsync at `time` draws nothing for the frame drawn off a vsync.
@@ -389,8 +456,12 @@ impl Pacer {
                 handed: None,
                 queue_cost: None,
                 at: 0,
-                costs: [0; COSTS],
-                told: 0,
+                light: Costs::new(),
+                firsts: Costs::new(),
+                rested: true,
+                first: None,
+                first_cost: None,
+                run: 0,
             }),
         }
     }
@@ -499,9 +570,7 @@ impl Pacer {
 
     /// A redraw begins at `time`.
     pub(crate) fn redraw_began(&self, time: i64) {
-        let mut frames = self.lock();
-        frames.began = Some(time);
-        frames.queued_now = false;
+        self.lock().redraw_began(time);
     }
 
     /// The redraw ended at `time`. Its frame is queued, unless the renderer tells when it is.
@@ -555,6 +624,7 @@ impl Pacer {
             self.requested.store(false, Ordering::SeqCst);
             return Vsync::Draw;
         }
+        frames.rested = true;
         Vsync::Rest
     }
 
@@ -614,6 +684,80 @@ mod tests {
         }
         assert!(pacer.request_now(true));
         assert_eq!(pacer.reached_vsync(rested), None, "drawn ahead, it is the next vsync's");
+    }
+
+    /// Draws a frame at `vsync`, begun 0.5 ms after it and queued `cost` ms after it began.
+    fn draw(pacer: &Pacer, display: &Display, vsync: i64, cost: f64) {
+        pacer.request();
+        assert_eq!(pacer.on_vsync(Some(display.slots(vsync)), display.time(vsync)), Vsync::Draw);
+        let began = display.time(vsync) + MS / 2;
+        pacer.redraw_began(began);
+        pacer.redraw_ended(began + MS);
+        pacer.presented(began + (cost * MS as f64) as i64);
+    }
+
+    /// Recorded on a phone at 120 Hz, whose latches came 8.2 ms after its vsyncs: a settings
+    /// screen opening queued its frames 6 to 9 ms after they began. After a rest, the first frame
+    /// of a fling, begun 2.36 ms after a vsync, was queued 4.69 ms later, in time for that
+    /// vsync's latch. The frames of the opening had placed it a refresh later.
+    #[test]
+    fn heavy_frames_do_not_count_for_a_frame_drawn_at_once() {
+        const OPENING: [f64; 48] = [
+            5.92, 5.45, 5.67, 6.80, 9.74, 8.89, 8.39, 8.40, 7.47, 8.71, 8.11, 7.35, 7.31, 7.15,
+            7.62, 8.25, 8.61, 7.37, 8.44, 9.00, 8.27, 7.53, 6.09, 5.59, 16.31, 7.50, 7.86, 8.70,
+            8.14, 7.16, 7.40, 7.66, 8.00, 7.77, 6.18, 7.77, 5.59, 6.93, 6.96, 8.30, 8.48, 8.89,
+            8.51, 6.34, 6.69, 8.15, 7.36, 8.30,
+        ];
+        let display = Display::steady(HZ_120, 8_200_000);
+        let pacer = Pacer::new();
+        for (vsync, &cost) in (0..).zip(OPENING.iter()) {
+            draw(&pacer, &display, vsync, cost);
+        }
+        let last = OPENING.len() as i64;
+        assert_eq!(pacer.on_vsync(Some(display.slots(last)), display.time(last)), Vsync::Rest);
+        let vsync = last + 200;
+        let began = display.time(vsync) + 2_360_000;
+        assert_eq!(display.slot(began + 4_690_000), vsync);
+        assert_eq!(pacer.reached_vsync(began), Some(display.time(vsync)));
+    }
+
+    /// Recorded on the same phone: the first frame of each short fling after a rest was queued 7
+    /// to 8 ms after it began, the frames after it about 6. Begun 1.46 ms after a vsync, it
+    /// missed that vsync's latch, which the frames after the first had placed it in time for.
+    #[test]
+    fn a_frame_drawn_after_a_rest_takes_as_long_as_the_first_frames_before_it() {
+        const STEADY: [f64; 8] = [5.35, 5.97, 5.93, 6.28, 5.25, 5.70, 6.05, 5.83];
+        let display = Display::steady(HZ_120, 8_200_000);
+        let pacer = Pacer::new();
+        let mut vsync = 0;
+        for first in [7.36, 7.01, 7.93, 7.13] {
+            draw(&pacer, &display, vsync, first);
+            for cost in STEADY.iter().chain(&STEADY) {
+                vsync += 1;
+                draw(&pacer, &display, vsync, *cost);
+            }
+            vsync += 1;
+            assert_eq!(
+                pacer.on_vsync(Some(display.slots(vsync)), display.time(vsync)),
+                Vsync::Rest
+            );
+            vsync += 100;
+        }
+        let began = display.time(vsync) + 1_460_000;
+        assert_eq!(display.slot(began + 7_360_000), vsync + 1);
+        assert_eq!(pacer.reached_vsync(began), Some(display.time(vsync + 1)));
+        // A lone redraw after a rest, as for a tap, does not count among them.
+        for _ in 0..3 {
+            draw(&pacer, &display, vsync, 1.0);
+            vsync += 1;
+            assert_eq!(
+                pacer.on_vsync(Some(display.slots(vsync)), display.time(vsync)),
+                Vsync::Rest
+            );
+            vsync += 100;
+        }
+        let began = display.time(vsync) + 1_460_000;
+        assert_eq!(pacer.reached_vsync(began), Some(display.time(vsync + 1)));
     }
 
     #[test]
