@@ -45,7 +45,7 @@ use ndk::native_window::NativeWindow;
 use super::{refresh_rate, SharedFlagSetter};
 use crate::platform_impl::android_fast::{Follow, Touched};
 use crate::platform_impl::android_pacer::{
-    near_period, next_vsync, Asked, DrawNow, Gaps, Pacer, Slots, Vsync,
+    drawn_vsync, near_period, Asked, DrawNow, Gaps, Pacer, Slots, Vsync,
 };
 
 macro_rules! debug {
@@ -295,10 +295,11 @@ impl VsyncHandle {
             Asked::DrawNow => {
                 // No vsync is behind this frame, so its lag is not logged.
                 self.shared.last_vsync.store(0, Ordering::Release);
-                let ahead = next_vsync(
+                let ahead = drawn_vsync(
                     self.shared.seen_vsync.load(Ordering::Acquire),
                     self.shared.seen_period.load(Ordering::Acquire),
                     monotonic_nanos(),
+                    self.shared.pacer.drew_ahead(),
                 );
                 self.shared.ahead_vsync.store(ahead.unwrap_or(0), Ordering::Release);
                 self.shared.redraw.set();
