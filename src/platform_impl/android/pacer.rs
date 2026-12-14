@@ -84,10 +84,13 @@ pub(crate) fn near_period(period: i64, gap: i64) -> bool {
     period.abs_diff(gap) <= period as u64 / 8
 }
 
-/// The first vsync after `now`, from the vsync `seen` last and the `period` after it; `None` when
-/// either is not known. A frame drawn at once stands for that vsync's frame.
-pub(crate) fn next_vsync(seen: i64, period: i64, now: i64) -> Option<i64> {
-    (seen > 0 && period > 0).then(|| seen + ((now - seen).max(0) / period + 1) * period)
+/// The vsync a frame drawn at once at `now` stands for, from the vsync `seen` last and the
+/// `period` after it; `None` when either is not known. Drawn `ahead`, in place of the next vsync's
+/// frame, it is that vsync. Otherwise the frame reaches the display a refresh before the next
+/// vsync's, as the frame of the vsync just past would have.
+pub(crate) fn drawn_vsync(seen: i64, period: i64, now: i64, ahead: bool) -> Option<i64> {
+    (seen > 0 && period > 0)
+        .then(|| seen + ((now - seen).max(0) / period + i64::from(ahead)) * period)
 }
 
 /// The gaps between vsync callbacks, against the period of a latch estimate.
@@ -443,6 +446,11 @@ impl Pacer {
         true
     }
 
+    /// Whether the frame drawn now is the next vsync's, drawn early.
+    pub(crate) fn drew_ahead(&self) -> bool {
+        self.ahead.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
@@ -527,12 +535,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_frame_drawn_at_once_stands_for_the_next_vsync() {
-        assert_eq!(next_vsync(100, 8, 101), Some(108));
-        assert_eq!(next_vsync(100, 8, 100), Some(108));
-        assert_eq!(next_vsync(100, 8, 125), Some(132), "vsyncs that came while resting");
-        assert_eq!(next_vsync(0, 8, 125), None);
-        assert_eq!(next_vsync(100, 0, 125), None);
+    fn a_frame_drawn_at_once_stands_for_the_vsync_whose_refresh_it_reaches() {
+        assert_eq!(drawn_vsync(100, 8, 101, true), Some(108));
+        assert_eq!(drawn_vsync(100, 8, 100, true), Some(108));
+        assert_eq!(drawn_vsync(100, 8, 125, true), Some(132), "vsyncs that came while resting");
+        // A phone at 120 Hz showed a frame drawn 2 ms after a vsync a refresh before the next
+        // vsync's frame, so it stands for the vsync just past.
+        assert_eq!(drawn_vsync(100, 8, 102, false), Some(100));
+        assert_eq!(drawn_vsync(100, 8, 125, false), Some(124), "vsyncs that came while resting");
+        assert_eq!(drawn_vsync(0, 8, 125, false), None);
+        assert_eq!(drawn_vsync(100, 0, 125, true), None);
     }
 
     #[test]
