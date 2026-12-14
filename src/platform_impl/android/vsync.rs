@@ -44,7 +44,9 @@ use ndk::native_window::NativeWindow;
 
 use super::{refresh_rate, SharedFlagSetter};
 use crate::platform_impl::android_fast::{Follow, Touched};
-use crate::platform_impl::android_pacer::{near_period, Asked, DrawNow, Gaps, Pacer, Slots, Vsync};
+use crate::platform_impl::android_pacer::{
+    drawn_vsync, near_period, Asked, DrawNow, Gaps, Pacer, Slots, Vsync,
+};
 
 macro_rules! debug {
     ($($arg:tt)*) => {
@@ -78,6 +80,16 @@ const LOOK_AGAIN: Duration = Duration::from_millis(150);
 
 /// Whether the window may ask for the display's fastest refresh rate.
 pub(crate) static FAST_WHILE_TOUCHED: AtomicBool = AtomicBool::new(true);
+
+/// What `setprop debug.winit.resample` says of touch resampling whatever the app asks, for
+/// comparing: `0` is off, `1` on.
+pub(crate) fn forced_resampling() -> Option<bool> {
+    match system_property(c"debug.winit.resample").as_deref() {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    }
+}
 
 /// The choreographer and window functions, looked up at run time: `postFrameCallback64` needs
 /// API 29, the refresh rate callback and the window's frame rate API 30, the frame timeline
@@ -172,6 +184,14 @@ struct Shared {
     main: AndroidAppWaker,
     /// The vsync of the redraw last let through, in `CLOCK_MONOTONIC` nanoseconds.
     last_vsync: AtomicI64,
+    /// The app asked for a redraw since it last heard that a finger moved.
+    asked: AtomicBool,
+    /// The last vsync callback, and the time since the one before it, for the vsync a frame
+    /// drawn at once stands for.
+    seen_vsync: AtomicI64,
+    seen_period: AtomicI64,
+    /// The vsync whose frame the redraw drawn at once stands for; 0 when not known.
+    ahead_vsync: AtomicI64,
     /// The next vsync logs how the latches are known: the window has a new surface.
     tell: AtomicBool,
     /// How long after its vsync each redraw began, in microseconds, for the log.
@@ -243,6 +263,10 @@ impl VsyncHandle {
             redraw,
             main: app.create_waker(),
             last_vsync: AtomicI64::new(0),
+            asked: AtomicBool::new(false),
+            seen_vsync: AtomicI64::new(0),
+            seen_period: AtomicI64::new(0),
+            ahead_vsync: AtomicI64::new(0),
             tell: AtomicBool::new(true),
             lags: Mutex::new(Vec::new()),
             touched: Mutex::new(Touched::new()),
@@ -259,11 +283,28 @@ impl VsyncHandle {
         Some(Self { shared, looper })
     }
 
+    /// The app asks for a redraw.
     pub(crate) fn request(&self) {
+        self.shared.asked.store(true, Ordering::Release);
+        self.ask();
+    }
+
+    /// Asks for the redraw that tells the app of a move held for it.
+    pub(crate) fn ask(&self) {
         match self.shared.pacer.ask(self.shared.draw_now, monotonic_nanos()) {
             Asked::DrawNow => {
                 // No vsync is behind this frame, so its lag is not logged.
                 self.shared.last_vsync.store(0, Ordering::Release);
+                let now = monotonic_nanos();
+                let ahead = self.shared.pacer.reached_vsync(now).or_else(|| {
+                    drawn_vsync(
+                        self.shared.seen_vsync.load(Ordering::Acquire),
+                        self.shared.seen_period.load(Ordering::Acquire),
+                        now,
+                        self.shared.pacer.drew_ahead(),
+                    )
+                });
+                self.shared.ahead_vsync.store(ahead.unwrap_or(0), Ordering::Release);
                 self.shared.redraw.set();
                 self.shared.main.wake();
                 self.looper.wake();
@@ -308,6 +349,26 @@ impl VsyncHandle {
                 Instant::now().checked_sub(Duration::from_nanos(ago))
             },
         }
+    }
+
+    /// The vsync of the redraw last let through, in `CLOCK_MONOTONIC` nanoseconds, or for a
+    /// redraw drawn at once, the vsync it stands for.
+    pub(crate) fn frame_nanos(&self) -> Option<i64> {
+        [&self.shared.last_vsync, &self.shared.ahead_vsync]
+            .into_iter()
+            .map(|vsync| vsync.load(Ordering::Acquire))
+            .find(|vsync| *vsync != 0)
+    }
+
+    /// The app is about to hear that a finger moved.
+    pub(crate) fn tells_move(&self) {
+        self.shared.asked.store(false, Ordering::Release);
+    }
+
+    /// Whether frames are being drawn, and the app answers moves by asking for them. An app that
+    /// does not would otherwise redraw for as long as a finger moves.
+    pub(crate) fn draws_moves(&self) -> bool {
+        self.shared.pacer.running() && self.shared.asked.load(Ordering::Acquire)
     }
 
     /// The first finger came down, or the last one lifted.
@@ -598,6 +659,14 @@ impl Context {
 
     fn vsync(&self, at: i64, slots: Option<Slots>) {
         self.posted.set(false);
+        let before = self.shared.seen_vsync.swap(at, Ordering::AcqRel);
+        // The display's period where it tells it; a rest leaves a gap of many.
+        let period = Some(self.period.get())
+            .filter(|period| *period > 0)
+            .or(Some(at - before).filter(|gap| before > 0 && (1..50_000_000).contains(gap)));
+        if let Some(period) = period {
+            self.shared.seen_period.store(period, Ordering::Release);
+        }
         if self.shared.tell.swap(false, Ordering::AcqRel) {
             info!("the first redraw after a rest: {}", self.path.borrow());
         }
@@ -780,7 +849,7 @@ unsafe extern "C" fn on_refresh_rate(period_nanos: i64, data: *mut c_void) {
 }
 
 /// The clock of the choreographer's frame times.
-fn monotonic_nanos() -> i64 {
+pub(crate) fn monotonic_nanos() -> i64 {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
     // `time_t` is 32 bits on armv7.
