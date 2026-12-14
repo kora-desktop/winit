@@ -2,12 +2,12 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::hash::Hash;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use android_activity::input::{
-    ImeOptions, InputEvent, InputType, KeyAction, Keycode, MotionAction, MotionEvent, Source,
+    ImeOptions, InputEvent, InputType, KeyAction, Keycode, MotionAction, MotionEvent,
     TextInputAction, TextInputState, TextSpan, ToolType,
 };
 use android_activity::{
@@ -24,7 +24,9 @@ use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEve
 use crate::keyboard::{Key, KeyLocation, NamedKey};
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::android_reopen::{ReopenOnTap, SLOP};
-use crate::platform_impl::android_resample::{Finger, Resampler, Sample};
+use crate::platform_impl::android_resample::{
+    is_touchscreen, resampling, Finger, Resampler, Sample,
+};
 use crate::platform_impl::{ime_text as ime, Fullscreen};
 use crate::window::{
     self, CursorGrabMode, CustomCursor, CustomCursorSource, ImePurpose, ResizeDirection, Theme,
@@ -49,21 +51,39 @@ static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 static IME_DISABLED: AtomicBool = AtomicBool::new(false);
 /// Set while the app asks for the soft keyboard, whether or not it is on screen.
 static KEYBOARD_WANTED: AtomicBool = AtomicBool::new(false);
-/// Whether the app wants moves placed for its frames; see `set_touch_resampling`.
-pub(crate) static TOUCH_RESAMPLING: AtomicBool = AtomicBool::new(false);
+/// Whether the app wants moves placed for its frames: 0 when it did not say, 1 no, 2 yes; see
+/// `set_touch_resampling`.
+static TOUCH_RESAMPLING: AtomicU8 = AtomicU8::new(0);
+/// The time the fingers' place last told stands for while resampling, in `CLOCK_MONOTONIC`
+/// nanoseconds; 0 when not resampling.
+static TOUCH_TIME: AtomicI64 = AtomicI64::new(0);
+
+pub(crate) fn set_touch_resampling(on: bool) {
+    TOUCH_RESAMPLING.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// See `platform::android::touch_time`.
+pub(crate) fn touch_time() -> Option<Instant> {
+    let time = TOUCH_TIME.load(Ordering::Relaxed);
+    let ago = (time != 0).then(|| (vsync::monotonic_nanos() - time).max(0) as u64)?;
+    Instant::now().checked_sub(Duration::from_nanos(ago))
+}
 /// Counts the times the window cleared the soft keyboard's text.
 static IME_RESETS: AtomicUsize = AtomicUsize::new(0);
 /// The soft keyboard's text against the app's; the window reads it when the app's text changes.
 static IME: Mutex<ime::ImeText> = Mutex::new(ime::ImeText::new());
 
-/// Where a motion event has the fingers.
-fn sample(motion: &MotionEvent<'_>) -> Sample {
-    let finger = |pointer: android_activity::input::Pointer<'_>| Finger {
+fn finger(pointer: android_activity::input::Pointer<'_>) -> Finger {
+    Finger {
         id: pointer.pointer_id(),
         x: pointer.x(),
         y: pointer.y(),
         pressure: pointer.pressure(),
-    };
+    }
+}
+
+/// Where a motion event has the fingers.
+fn sample(motion: &MotionEvent<'_>) -> Sample {
     Sample {
         device: motion.device_id(),
         time: motion.event_time(),
@@ -474,16 +494,25 @@ impl<T: 'static> EventLoop<T> {
         match event {
             InputEvent::MotionEvent(motion_event) if resampled => {
                 self.follow_tap(android_app, motion_event);
-                let hold = self.vsync.as_ref().is_some_and(VsyncHandle::draws_moves);
-                let told = self.resampler.moved(sample(motion_event), hold);
+                let answered = self.vsync.as_ref().is_some_and(VsyncHandle::draws_moves);
+                let told = self.resampler.moved(sample(motion_event), answered);
                 self.tell_move(told, callback);
-                if let Some(vsync) = self.vsync.as_ref().filter(|_| hold) {
+                if let Some(vsync) = self.vsync.as_ref().filter(|_| self.resampler.holds()) {
                     vsync.ask();
                 }
             },
             InputEvent::MotionEvent(motion_event) => {
-                let down =
-                    matches!(motion_event.action(), MotionAction::Down | MotionAction::PointerDown);
+                let action = motion_event.action();
+                let down = matches!(action, MotionAction::Down | MotionAction::PointerDown);
+                let lifted = matches!(action, MotionAction::Up | MotionAction::PointerUp)
+                    .then(|| motion_event.pointer_at_index(motion_event.pointer_index()))
+                    .and_then(|pointer| {
+                        self.resampler.lift_place(&finger(pointer), motion_event.event_time())
+                    });
+                if down || action == MotionAction::Move {
+                    let time = if self.resampling() { motion_event.event_time() } else { 0 };
+                    TOUCH_TIME.store(time, Ordering::Relaxed);
+                }
                 self.resampler.restart(down.then(|| sample(motion_event)));
                 let window_id = window::WindowId(WindowId);
                 let device_id = event::DeviceId(DeviceId(motion_event.device_id()));
@@ -523,8 +552,11 @@ impl<T: 'static> EventLoop<T> {
                         };
 
                     for pointer in pointers {
-                        let location =
-                            PhysicalPosition { x: pointer.x() as _, y: pointer.y() as _ };
+                        let (x, y) = match (phase, lifted) {
+                            (event::TouchPhase::Ended, Some(shown)) => shown,
+                            _ => (pointer.x(), pointer.y()),
+                        };
+                        let location = PhysicalPosition { x: x as _, y: y as _ };
                         trace!(
                             "Input event {device_id:?}, {phase:?}, loc={location:?}, \
                              pointer={pointer:?}"
@@ -617,11 +649,19 @@ impl<T: 'static> EventLoop<T> {
         input_status
     }
 
-    /// Tells a tap from the other touches, for [`ReopenOnTap`].
+    fn resampling(&self) -> bool {
+        let app = match TOUCH_RESAMPLING.load(Ordering::Relaxed) {
+            0 => None,
+            said => Some(said == 2),
+        };
+        resampling(self.forced_resampling, app)
+    }
+
     fn resamples(&self, motion: &MotionEvent<'_>) -> bool {
-        self.forced_resampling.unwrap_or_else(|| TOUCH_RESAMPLING.load(Ordering::Relaxed))
+        self.vsync.is_some()
+            && self.resampling()
             && motion.action() == MotionAction::Move
-            && motion.source() == Source::Touchscreen
+            && is_touchscreen(motion.source().into())
             && motion
                 .pointers()
                 .all(|pointer| matches!(pointer.tool_type(), ToolType::Finger | ToolType::Unknown))
@@ -648,7 +688,8 @@ impl<T: 'static> EventLoop<T> {
     where
         F: FnMut(event::Event<T>, &RootAEL),
     {
-        let Some(Sample { device, fingers, .. }) = place else { return false };
+        let Some(Sample { device, time, fingers }) = place else { return false };
+        TOUCH_TIME.store(time, Ordering::Relaxed);
         if let Some(vsync) = &self.vsync {
             vsync.tells_move();
         }
@@ -668,6 +709,7 @@ impl<T: 'static> EventLoop<T> {
         true
     }
 
+    /// Tells a tap from the other touches, for [`ReopenOnTap`].
     fn follow_tap(&mut self, app: &AndroidApp, motion: &MotionEvent<'_>) {
         let finger = motion.pointer_at_index(0);
         match motion.action() {
