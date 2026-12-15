@@ -23,7 +23,7 @@ use objc2_ui_kit::{
 };
 
 use crate::error::EventLoopError;
-use crate::event::Event;
+use crate::event::{Event, WindowEvent};
 use crate::event_loop::{
     ActiveEventLoop as RootActiveEventLoop, ControlFlow, DeviceEvents, EventLoopClosed,
 };
@@ -31,9 +31,9 @@ use crate::platform::ios::Idiom;
 use crate::platform_impl::ios::app_state::{EventLoopHandler, HandlePendingUserEvents};
 use crate::window::{CustomCursor, CustomCursorSource, Theme};
 
-use super::app_state::{send_occluded_event_for_all_windows, AppState, EventWrapper};
+use super::app_state::{send_event_to_all_windows, AppState, EventWrapper};
 use super::notification_center::create_observer;
-use super::{app_state, monitor, MonitorHandle};
+use super::{app_state, monitor, theme, MonitorHandle};
 
 #[derive(Debug)]
 pub struct ActiveEventLoop {
@@ -66,7 +66,7 @@ impl ActiveEventLoop {
 
     #[inline]
     pub fn system_theme(&self) -> Option<Theme> {
-        None
+        theme::current(self.mtm)
     }
 
     #[cfg(feature = "rwh_06")]
@@ -192,6 +192,7 @@ impl<T: 'static> EventLoop<T> {
             unsafe { UIApplicationDidBecomeActiveNotification },
             move |_| {
                 app_state::handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::Resumed));
+                theme::tell(mtm, true);
             },
         );
         let _will_resign_active_observer = create_observer(
@@ -213,7 +214,8 @@ impl<T: 'static> EventLoop<T> {
                 // SAFETY: The `object` in `UIApplicationWillEnterForegroundNotification` is
                 // documented to be `UIApplication`.
                 let app: Retained<UIApplication> = unsafe { Retained::cast(app) };
-                send_occluded_event_for_all_windows(&app, false);
+                send_event_to_all_windows(&app, &WindowEvent::Occluded(false));
+                theme::tell(mtm, true);
             },
         );
         let _did_enter_background_observer = create_observer(
@@ -227,7 +229,7 @@ impl<T: 'static> EventLoop<T> {
                 // SAFETY: The `object` in `UIApplicationDidEnterBackgroundNotification` is
                 // documented to be `UIApplication`.
                 let app: Retained<UIApplication> = unsafe { Retained::cast(app) };
-                send_occluded_event_for_all_windows(&app, true);
+                send_event_to_all_windows(&app, &WindowEvent::Occluded(true));
             },
         );
         let _will_terminate_observer = create_observer(
