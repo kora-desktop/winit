@@ -15,6 +15,7 @@ use objc2_ui_kit::{
 use tracing::{debug, warn};
 
 use super::app_state::EventWrapper;
+use super::theme;
 use super::view::WinitView;
 use super::view_controller::WinitViewController;
 use crate::cursor::Cursor;
@@ -91,6 +92,9 @@ impl WinitUIWindow {
             // SAFETY: Just checked that the scene is a `UIWindowScene`.
             let scene = scene.map(|scene| unsafe { &*(scene as *const _ as *const UIWindowScene) });
             unsafe { this.setWindowScene(scene) };
+            if let Some(scene) = scene {
+                theme::watch(scene);
+            }
         }
 
         // After the scene: a controller the window had before keeps no track of the scene's
@@ -504,8 +508,7 @@ impl Inner {
     }
 
     pub fn theme(&self) -> Option<Theme> {
-        warn!("`Window::theme` is ignored on iOS");
-        None
+        theme::current(MainThreadMarker::new()?)
     }
 
     pub fn set_content_protected(&self, _protected: bool) {}
