@@ -85,10 +85,19 @@ impl TextLayout {
         self.boxes.len().saturating_sub(1)
     }
 
-    /// The caret before char `index`, or after the text at its end.
+    /// The caret before char `index`, or after the text at its end. The app draws its own, and
+    /// UIKit draws one as wide as this says, so it has no width: there is never a second one.
     pub(crate) fn caret(&self, index: usize) -> Option<Rect> {
         let b = self.boxes.get(index.min(self.chars()))?;
-        Some(Rect { x: b.x, y: b.y, width: 2.0, height: b.height })
+        Some(Rect { x: b.x, y: b.y, width: 0.0, height: b.height })
+    }
+
+    /// Whether the text is somewhere else than in `before`, more than typing moves it.
+    pub(crate) fn moved_from(&self, before: &TextLayout) -> bool {
+        let (Some(now), Some(before)) = (self.boxes.first(), before.boxes.first()) else {
+            return false;
+        };
+        (now.x - before.x).abs() > 1.0 || (now.y - before.y).abs() > 1.0
     }
 
     /// One rectangle per line that chars `start..end` cover, cut to the area.
@@ -258,18 +267,21 @@ mod tests {
     #[test]
     fn a_selection_has_a_rectangle_per_line() {
         let layout = two_lines();
-        assert_eq!(layout.selection_rects(1, 4), vec![
-            SelectionRect {
-                rect: rect(10.0, 100.0, 10.0, 20.0),
-                contains_start: true,
-                contains_end: false,
-            },
-            SelectionRect {
-                rect: rect(0.0, 120.0, 10.0, 20.0),
-                contains_start: false,
-                contains_end: true,
-            },
-        ]);
+        assert_eq!(
+            layout.selection_rects(1, 4),
+            vec![
+                SelectionRect {
+                    rect: rect(10.0, 100.0, 10.0, 20.0),
+                    contains_start: true,
+                    contains_end: false,
+                },
+                SelectionRect {
+                    rect: rect(0.0, 120.0, 10.0, 20.0),
+                    contains_start: false,
+                    contains_end: true,
+                },
+            ]
+        );
         assert_eq!(layout.selection_rects(4, 1).len(), 2);
         assert!(layout.selection_rects(2, 2).is_empty());
     }
@@ -289,10 +301,23 @@ mod tests {
     #[test]
     fn the_caret_sits_before_its_char_and_after_the_text_at_the_end() {
         let layout = two_lines();
-        assert_eq!(layout.caret(1), Some(rect(10.0, 100.0, 2.0, 20.0)));
-        assert_eq!(layout.caret(5), Some(rect(20.0, 120.0, 2.0, 20.0)));
-        assert_eq!(layout.caret(9), Some(rect(20.0, 120.0, 2.0, 20.0)));
+        assert_eq!(layout.caret(1), Some(rect(10.0, 100.0, 0.0, 20.0)));
+        assert_eq!(layout.caret(5), Some(rect(20.0, 120.0, 0.0, 20.0)));
+        assert_eq!(layout.caret(9), Some(rect(20.0, 120.0, 0.0, 20.0)));
         assert_eq!(TextLayout::default().caret(0), None);
+    }
+
+    #[test]
+    fn the_text_moves_with_the_field_and_not_by_typing() {
+        let before = two_lines();
+        let mut typed = before.clone();
+        typed.boxes.push(rect(30.0, 120.0, 0.0, 20.0));
+        assert!(!typed.moved_from(&before));
+        let mut lifted = before.clone();
+        for b in &mut lifted.boxes {
+            b.y -= 213.0;
+        }
+        assert!(lifted.moved_from(&before));
     }
 
     #[test]

@@ -789,7 +789,7 @@ declare_class!(
             let area = self.ivars().ime_cursor_area.get();
             CGRect {
                 origin: CGPoint { x: area.origin.x + area.size.width, y: area.origin.y },
-                size: CGSize { width: 2.0, height: area.size.height },
+                size: CGSize { width: 0.0, height: area.size.height },
             }
         }
 
@@ -1157,11 +1157,15 @@ impl WinitView {
     /// Turns UIKit's own selection on for the field drawn at `layout`, or off. The layout
     /// must have a box for each char of the field's text and one for the end.
     pub(crate) fn set_text_layout(&self, layout: Option<TextLayout>) {
-        let moved = {
+        let (moved, field_moved) = {
             let mut current = self.ivars().text_layout.borrow_mut();
             let moved = current.is_some() && *current != layout;
+            let field_moved = match (&*current, &layout) {
+                (Some(before), Some(now)) => now.moved_from(before),
+                _ => false,
+            };
             *current = layout;
-            moved
+            (moved, field_moved)
         };
         let on = self.ivars().text_layout.borrow().is_some();
         let interaction = self.ivars().text_interaction.borrow().clone();
@@ -1205,16 +1209,25 @@ impl WinitView {
             },
             (true, Some(_)) if moved => {
                 // The text moved under the selection, as in a scroll: redraw it there.
-                let interactions: Option<Retained<NSArray<AnyObject>>> =
-                    unsafe { msg_send_id![self, interactions] };
-                for interaction in interactions.iter().flat_map(|all| all.iter()) {
-                    let update = sel!(setNeedsSelectionUpdate);
-                    if unsafe { msg_send![interaction, respondsToSelector: update] } {
-                        let _: () = unsafe { msg_send![interaction, setNeedsSelectionUpdate] };
-                    }
+                self.tell_interactions(sel!(setNeedsSelectionUpdate));
+                // The edit menu stays where it opened, over what is there now.
+                if field_moved {
+                    self.tell_interactions(sel!(dismissMenu));
                 }
             },
             _ => {},
+        }
+    }
+
+    /// Sends `message`, which takes nothing, to the view's interactions that know it: UIKit's
+    /// selection and edit menu are interactions of their own beside the `UITextInteraction`.
+    fn tell_interactions(&self, message: Sel) {
+        let interactions: Option<Retained<NSArray<AnyObject>>> =
+            unsafe { msg_send_id![self, interactions] };
+        for interaction in interactions.iter().flat_map(|all| all.iter()) {
+            if unsafe { msg_send![interaction, respondsToSelector: message] } {
+                let _: *mut AnyObject = unsafe { msg_send![interaction, performSelector: message] };
+            }
         }
     }
 
