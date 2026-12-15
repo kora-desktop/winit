@@ -429,6 +429,8 @@ impl Inner {
         };
         self.view.set_text_layout(layout.map(|layout| TextLayout {
             area: rect(&layout.area),
+            touch: rect(&layout.touch),
+            covers: layout.covers.iter().map(rect).collect(),
             boxes: layout.boxes.iter().map(rect).collect(),
         }));
     }
