@@ -1,6 +1,6 @@
 #![deny(unused_results)]
 
-use std::cell::{RefCell, RefMut};
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::HashSet;
 use std::os::raw::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -743,6 +743,22 @@ pub(crate) fn send_occluded_event_for_all_windows(application: &UIApplication, o
     handle_nonuser_events(mtm, events);
 }
 
+thread_local! {
+    static TURNS_BEGUN: Cell<u64> = const { Cell::new(0) };
+    static TURNS_DONE: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Marks the moment an edit goes to the app, for [`had_turn_since`].
+pub(crate) fn turn() -> u64 {
+    TURNS_BEGUN.with(Cell::get)
+}
+
+/// Whether a whole turn of the app, up to its `AboutToWait`, began and ended after `turn`. One
+/// that was under way then may have queued the edit for the next.
+pub(crate) fn had_turn_since(turn: u64) -> bool {
+    TURNS_DONE.with(Cell::get) > turn
+}
+
 pub fn handle_main_events_cleared(mtm: MainThreadMarker) {
     let mut this = AppState::get_mut(mtm);
     if !this.has_launched() || this.has_terminated() {
@@ -769,8 +785,10 @@ pub fn handle_main_events_cleared(mtm: MainThreadMarker) {
         .collect();
     drop(this);
 
+    TURNS_BEGUN.with(|begun| begun.set(begun.get() + 1));
     handle_nonuser_events(mtm, redraw_events);
     handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::AboutToWait));
+    TURNS_DONE.with(|done| done.set(TURNS_BEGUN.with(Cell::get)));
 }
 
 pub fn handle_events_cleared(mtm: MainThreadMarker) {
