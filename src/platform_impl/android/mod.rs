@@ -13,6 +13,7 @@ use android_activity::input::{
 use android_activity::{
     AndroidApp, AndroidAppWaker, ConfigurationRef, InputStatus, MainEvent, Rect,
 };
+use ndk::configuration::UiModeNight;
 use tracing::{debug, trace, warn};
 
 use crate::cursor::Cursor;
@@ -212,6 +213,17 @@ pub struct EventLoop<T: 'static> {
     reopen_on_tap: ReopenOnTap,
     resampler: Resampler,
     forced_resampling: Option<bool>,
+    // The theme the app was last told.
+    theme: Option<Theme>,
+}
+
+/// The phone's light or dark mode.
+fn system_theme(app: &AndroidApp) -> Option<Theme> {
+    match app.config().ui_mode_night() {
+        UiModeNight::Yes => Some(Theme::Dark),
+        UiModeNight::No => Some(Theme::Light),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -278,6 +290,7 @@ impl<T: 'static> EventLoop<T> {
             reopen_on_tap: ReopenOnTap::default(),
             resampler: Resampler::default(),
             forced_resampling: vsync::forced_resampling(),
+            theme: system_theme(android_app),
         })
     }
 
@@ -356,6 +369,15 @@ impl<T: 'static> EventLoop<T> {
                                 )),
                                 scale_factor,
                             },
+                        };
+                        callback(event, self.window_target());
+                    }
+                    let theme = system_theme(&self.android_app);
+                    if let Some(theme) = theme.filter(|_| theme != self.theme) {
+                        self.theme = Some(theme);
+                        let event = event::Event::WindowEvent {
+                            window_id: window::WindowId(WindowId),
+                            event: event::WindowEvent::ThemeChanged(theme),
                         };
                         callback(event, self.window_target());
                     }
@@ -959,7 +981,7 @@ impl ActiveEventLoop {
 
     #[inline]
     pub fn system_theme(&self) -> Option<Theme> {
-        None
+        system_theme(&self.app)
     }
 
     #[cfg(feature = "rwh_06")]
@@ -1378,7 +1400,7 @@ impl Window {
     pub fn set_theme(&self, _theme: Option<Theme>) {}
 
     pub fn theme(&self) -> Option<Theme> {
-        None
+        system_theme(&self.app)
     }
 
     pub fn set_content_protected(&self, _protected: bool) {}
