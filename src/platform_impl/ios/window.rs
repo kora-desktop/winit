@@ -436,6 +436,7 @@ impl Inner {
             touch: rect(&layout.touch),
             covers: layout.covers.iter().map(rect).collect(),
             boxes: layout.boxes.iter().map(rect).collect(),
+            tint: layout.tint,
         }));
     }
 

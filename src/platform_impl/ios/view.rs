@@ -1,15 +1,16 @@
 #![allow(clippy::unnecessary_cast)]
 use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::{class, declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_foundation::{
     CGFloat, CGPoint, CGRect, CGSize, MainThreadMarker, NSArray, NSNotification,
     NSNotificationCenter, NSObject, NSRange, NSSet, NSString, NSValue,
 };
 use objc2_ui_kit::{
-    NSValueUIGeometryExtensions, UICoordinateSpace, UIEvent, UIForceTouchCapability,
+    NSValueUIGeometryExtensions, UIColor, UICoordinateSpace, UIEvent, UIForceTouchCapability,
     UIGestureRecognizer, UIGestureRecognizerDelegate, UIGestureRecognizerState, UIKeyInput,
     UIKeyboardFrameEndUserInfoKey, UIKeyboardType, UIKeyboardWillChangeFrameNotification,
     UIKeyboardWillHideNotification, UIKeyboardWillShowNotification, UIPanGestureRecognizer,
@@ -58,7 +59,18 @@ pub struct WinitViewState {
     edited: Cell<u64>,
     /// Where the app draws the field's text, while UIKit's selection works on it.
     text_layout: RefCell<Option<TextLayout>>,
+    tint: Cell<Option<[f32; 4]>>,
     text_interaction: RefCell<Option<Retained<UITextInteraction>>>,
+    /// When and where the only finger on the view came down, until it lifts.
+    touched_at: Cell<Option<(Instant, CGPoint)>>,
+    /// When the finger that is down focused the field by holding it.
+    held_to_focus: Cell<Option<Instant>>,
+    /// Whether the edit menu opens as soon as the field rests.
+    menu_due: Cell<bool>,
+    /// When the edit menu opened after a hold, until the next touch or letter.
+    menu_opened: Cell<Option<Instant>>,
+    /// The edit menu after a hold: UIKit's own shows none that it did not open itself.
+    hold_menu: RefCell<Option<Retained<AnyObject>>>,
 
     // The soft keyboard's frame in screen space while it is shown.
     keyboard_frame: Cell<Option<CGRect>>,
@@ -199,6 +211,12 @@ declare_class!(
 
         #[method(touchesBegan:withEvent:)]
         fn touches_began(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
+            self.cancel_edit_menu();
+            self.ivars().held_to_focus.set(None);
+            let only = touches.iter().next().filter(|_| touches.count() == 1);
+            self.ivars()
+                .touched_at
+                .set(only.map(|touch| (Instant::now(), touch.locationInView(Some(self)))));
             self.handle_touches(touches)
         }
 
@@ -209,11 +227,17 @@ declare_class!(
 
         #[method(touchesEnded:withEvent:)]
         fn touches_ended(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
+            self.ivars().touched_at.set(None);
+            if let Some(focused_at) = self.ivars().held_to_focus.take() {
+                let wait = KEYBOARD_STARTS.saturating_sub(focused_at.elapsed()).as_secs_f64();
+                self.open_edit_menu_after(wait.max(FIELD_RESTS));
+            }
             self.handle_touches(touches)
         }
 
         #[method(touchesCancelled:withEvent:)]
         fn touches_cancelled(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
+            self.ivars().held_to_focus.set(None);
             self.handle_touches(touches)
         }
 
@@ -380,8 +404,9 @@ declare_class!(
             let selected = field.cursor != field.anchor;
             let all = field.cursor.min(field.anchor) == 0
                 && field.cursor.max(field.anchor) == field.text.len();
+            let secret = self.is_secret();
             if action == sel!(cut:) || action == sel!(copy:) {
-                editing && selected
+                editing && selected && !secret
             } else if action == sel!(paste:) {
                 editing && unsafe { UIPasteboard::generalPasteboard().hasStrings() }
             } else if action == sel!(selectAll:) {
@@ -422,6 +447,13 @@ declare_class!(
             trace_input!("selectAll");
             let len = self.ivars().field.borrow().field().text.len();
             self.select_announced(len, 0);
+        }
+
+        #[method(winitOpenEditMenu)]
+        fn open_due_edit_menu(&self) {
+            if self.ivars().menu_due.take() {
+                self.open_edit_menu();
+            }
         }
 
         // Selects the word at the caret.
@@ -490,7 +522,7 @@ declare_class!(
 
         #[method(isSecureTextEntry)]
         fn is_secure_text_entry(&self) -> bool {
-            self.ivars().ime_purpose.get() == ImePurpose::Password
+            self.is_secret()
         }
     }
 
@@ -791,7 +823,7 @@ declare_class!(
             let area = self.ivars().ime_cursor_area.get();
             CGRect {
                 origin: CGPoint { x: area.origin.x + area.size.width, y: area.origin.y },
-                size: CGSize { width: 0.0, height: area.size.height },
+                size: CGSize { width: text_layout::CARET_WIDTH as _, height: area.size.height },
             }
         }
 
@@ -864,6 +896,18 @@ declare_class!(
             trace_input!("interactionShouldBegin at {:?}: {begin}", (point.x, point.y));
             begin
         }
+
+        // UIKit's own fields open the edit menu when a hold ends at the caret. For another text
+        // input UIKit moves the caret and leaves it there, so the view opens the menu.
+        #[method(interactionDidEnd:)]
+        fn interaction_did_end(&self, _interaction: &UITextInteraction) {
+            let held = self.ivars().touched_at.get().is_some_and(|(at, _)| at.elapsed() >= HOLD);
+            trace_input!("interactionDidEnd, held: {held}");
+            if held {
+                self.ivars().touched_at.set(None);
+                self.open_edit_menu_after(0.0);
+            }
+        }
     }
 );
 
@@ -890,7 +934,13 @@ impl WinitView {
             input_delegate: RefCell::new(None),
             tokenizer: RefCell::new(None),
             text_layout: RefCell::new(None),
+            tint: Cell::new(None),
             text_interaction: RefCell::new(None),
+            touched_at: Cell::new(None),
+            held_to_focus: Cell::new(None),
+            menu_due: Cell::new(false),
+            menu_opened: Cell::new(None),
+            hold_menu: RefCell::new(None),
 
             keyboard_frame: Cell::new(None),
             ime_purpose: Cell::new(ImePurpose::Normal),
@@ -1168,10 +1218,22 @@ impl WinitView {
                 (Some(before), Some(now)) => now.moved_from(before),
                 _ => false,
             };
+            // The text interaction leaves the hold that focuses a field to the app.
+            let held = self.ivars().touched_at.get().filter(|(at, _)| at.elapsed() >= HOLD);
+            if let (Some((_, at)), Some(now)) = (held, &layout) {
+                if now.came_under(current.as_ref(), at.x as _, at.y as _) {
+                    self.ivars().held_to_focus.set(Some(Instant::now()));
+                }
+            }
             *current = layout;
             (moved, field_moved)
         };
         let on = self.ivars().text_layout.borrow().is_some();
+        if on {
+            self.take_tint();
+        } else {
+            self.cancel_edit_menu();
+        }
         let interaction = self.ivars().text_interaction.borrow().clone();
         match (on, interaction) {
             (true, None) => {
@@ -1201,6 +1263,7 @@ impl WinitView {
                     }
                 }
                 *self.ivars().text_interaction.borrow_mut() = Some(interaction);
+                self.show_caret();
             },
             (false, Some(interaction)) => {
                 trace_input!("text interaction off");
@@ -1217,6 +1280,10 @@ impl WinitView {
                 // The edit menu stays where it opened, over what is there now.
                 if field_moved {
                     self.tell_interactions(sel!(dismissMenu));
+                    let opened = self.ivars().menu_opened.get();
+                    if self.ivars().menu_due.get() || opened.is_some_and(|at| at.elapsed() < RISE) {
+                        self.open_edit_menu_after(FIELD_RESTS);
+                    }
                 }
             },
             _ => {},
@@ -1232,6 +1299,106 @@ impl WinitView {
             if unsafe { msg_send![interaction, respondsToSelector: message] } {
                 let _: *mut AnyObject = unsafe { msg_send![interaction, performSelector: message] };
             }
+        }
+    }
+
+    /// Shows UIKit's caret at once. For a view that already has the keyboard when it gets its text
+    /// interaction, UIKit waits for the first touch or letter.
+    fn show_caret(&self) {
+        // Since iOS 17.
+        let Some(display) = AnyClass::get("UITextSelectionDisplayInteraction") else { return };
+        let interactions: Option<Retained<NSArray<AnyObject>>> =
+            unsafe { msg_send_id![self, interactions] };
+        for interaction in interactions.iter().flat_map(|all| all.iter()) {
+            if unsafe { msg_send![interaction, isKindOfClass: display] } {
+                trace_input!("show the caret");
+                let _: () = unsafe { msg_send![interaction, setActivated: true] };
+                let _: () = unsafe { msg_send![interaction, setNeedsSelectionUpdate] };
+            }
+        }
+    }
+
+    /// Draws the caret, the handles and the selection in the colour the field asks for.
+    fn take_tint(&self) {
+        let tint = self.ivars().text_layout.borrow().as_ref().and_then(|layout| layout.tint);
+        if self.ivars().tint.replace(tint) == tint {
+            return;
+        }
+        let color = tint.map(|[red, green, blue, alpha]| unsafe {
+            UIColor::colorWithRed_green_blue_alpha(red as _, green as _, blue as _, alpha as _)
+        });
+        unsafe { self.setTintColor(color.as_deref()) };
+    }
+
+    fn is_secret(&self) -> bool {
+        self.ivars().ime_purpose.get() == ImePurpose::Password
+    }
+
+    /// Opens the edit menu in `seconds`, or later if the field moves until then: UIKit has set
+    /// the caret by then, and a field that rises with the keyboard has arrived.
+    fn open_edit_menu_after(&self, seconds: f64) {
+        self.cancel_edit_menu();
+        self.ivars().menu_due.set(true);
+        let none: Option<&AnyObject> = None;
+        unsafe {
+            let _: () = msg_send![
+                self,
+                performSelector: sel!(winitOpenEditMenu),
+                withObject: none,
+                afterDelay: seconds
+            ];
+        }
+    }
+
+    fn cancel_edit_menu(&self) {
+        self.ivars().menu_opened.set(None);
+        if self.ivars().menu_due.take() {
+            let none: Option<&AnyObject> = None;
+            unsafe {
+                let _: () = msg_send![
+                    class!(NSObject),
+                    cancelPreviousPerformRequestsWithTarget: self,
+                    selector: sel!(winitOpenEditMenu),
+                    object: none
+                ];
+            }
+        }
+    }
+
+    fn close_edit_menu(&self) {
+        self.cancel_edit_menu();
+        self.tell_interactions(sel!(dismissMenu));
+    }
+
+    /// Opens the edit menu at the caret, with what `canPerformAction` allows.
+    fn open_edit_menu(&self) {
+        let (start, end) = self.document().selection16();
+        let caret = self.with_layout(|layout, text| {
+            layout.caret(text_layout::char_index(text, start)).filter(|_| start == end)
+        });
+        // With a selection UIKit opens it.
+        let Some(Some(caret)) = caret else { return };
+        // Since iOS 16.
+        let (Some(menu), Some(configuration)) =
+            (AnyClass::get("UIEditMenuInteraction"), AnyClass::get("UIEditMenuConfiguration"))
+        else {
+            return;
+        };
+        trace_input!("open the edit menu");
+        self.ivars().menu_opened.set(Some(Instant::now()));
+        let at = CGPoint { x: (caret.x + caret.width / 2.0) as _, y: caret.y as _ };
+        let none: Option<&AnyObject> = None;
+        let mut hold_menu = self.ivars().hold_menu.borrow_mut();
+        let interaction = hold_menu.get_or_insert_with(|| unsafe {
+            let interaction: Retained<AnyObject> =
+                msg_send_id![msg_send_id![menu, alloc], initWithDelegate: none];
+            let _: () = msg_send![self, addInteraction: &*interaction];
+            interaction
+        });
+        unsafe {
+            let configuration: Retained<AnyObject> =
+                msg_send_id![configuration, configurationWithIdentifier: none, sourcePoint: at];
+            let _: () = msg_send![&**interaction, presentEditMenuWithConfiguration: &*configuration];
         }
     }
 
@@ -1352,6 +1519,7 @@ impl WinitView {
     }
 
     fn handle_insert_text(&self, text: &NSString) {
+        self.close_edit_menu();
         self.ivars().edited.set(app_state::turn());
         let window = self.window().unwrap();
         let window_id = RootWindowId(window.id());
@@ -1403,6 +1571,7 @@ impl WinitView {
     }
 
     fn handle_delete_backward(&self) {
+        self.close_edit_menu();
         self.ivars().edited.set(app_state::turn());
         let window = self.window().unwrap();
         let window_id = RootWindowId(window.id());
@@ -1442,6 +1611,20 @@ const DOWN: isize = 5;
 
 /// How far outside the field's text a touch still selects, for the handles that stick out.
 const HANDLE_REACH: f64 = 24.0;
+
+/// How long a finger stays down before it holds the text instead of tapping it, a little less
+/// than UIKit's half second, which the app's own long press uses too.
+const HOLD: Duration = Duration::from_millis(450);
+
+/// How long, in seconds, a moving field has to stay in place before the edit menu opens.
+const FIELD_RESTS: f64 = 0.15;
+
+/// How long after a field gets the focus the keyboard has begun to move it.
+const KEYBOARD_STARTS: Duration = Duration::from_millis(450);
+
+/// How long after it opened the edit menu comes back when the field moves: the keyboard is still
+/// rising. Later it is a scroll, which closes the menu.
+const RISE: Duration = Duration::from_millis(600);
 
 fn cg_rect(rect: text_layout::Rect) -> CGRect {
     CGRect {

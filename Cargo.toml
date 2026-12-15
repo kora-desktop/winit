@@ -209,6 +209,7 @@ features = [
 version = "0.2.2"
 features = [
     "UIApplication",
+    "UIColor",
     "UIDevice",
     "UIEvent",
     "UIGeometry",
