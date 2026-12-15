@@ -1901,6 +1901,12 @@ pub struct ImeTextLayout {
     /// The part of the window where the field shows its text. Touches there select it, and
     /// selection drawn by the platform is cut to it.
     pub area: ImeRect,
+    /// The part of the window where touches belong to the field, such as all of its box with the
+    /// padding. They are the platform's selection's there, as they are on `area`.
+    pub touch: ImeRect,
+    /// What the app draws over the field, such as a dialog. The platform leaves touches there to
+    /// the app and draws no selection there.
+    pub covers: Vec<ImeRect>,
     /// The box of each `char` of the surrounding text, in order, followed by the caret after
     /// the last char: one more box than the text has chars. A line break's box is the caret
     /// at the end of its line, and a char out of sight may have an empty box beyond `area`.
