@@ -55,6 +55,25 @@ impl Rect {
         (right >= x && bottom > y).then_some(Rect { x, y, width: right - x, height: bottom - y })
     }
 
+    /// What is left of the rectangle beside, above and below `cover`.
+    fn without(&self, cover: &Rect) -> Vec<Rect> {
+        let Some(hole) = self.intersection(cover).filter(|hole| hole.width > 0.0) else {
+            return vec![*self];
+        };
+        let side =
+            |x: f64, right: f64| Rect { x, y: hole.y, width: right - x, height: hole.height };
+        let row = |y: f64, bottom: f64| Rect { y, height: bottom - y, ..*self };
+        [
+            row(self.y, hole.y),
+            side(self.x, hole.x),
+            side(hole.right(), self.right()),
+            row(hole.bottom(), self.bottom()),
+        ]
+        .into_iter()
+        .filter(|left| left.width > 0.0 && left.height > 0.0)
+        .collect()
+    }
+
     /// Whether `other` sits on the same line: their middles are at the same height.
     fn same_line(&self, other: &Rect) -> bool {
         let middle = |r: &Rect| r.y + r.height / 2.0;
@@ -75,6 +94,10 @@ pub(crate) struct SelectionRect {
 pub(crate) struct TextLayout {
     /// The part of the view that shows the field's text.
     pub area: Rect,
+    /// The part of the view where touches are the field's, its padding included.
+    pub touch: Rect,
+    /// What lies over the field.
+    pub covers: Vec<Rect>,
     /// One more than the chars of the text: the last is the caret after the last char.
     pub boxes: Vec<Rect>,
 }
@@ -100,7 +123,16 @@ impl TextLayout {
         (now.x - before.x).abs() > 1.0 || (now.y - before.y).abs() > 1.0
     }
 
-    /// One rectangle per line that chars `start..end` cover, cut to the area.
+    /// Whether a touch is for the field's text: on the field, or as far as `handles` reach
+    /// around the text while something is selected, and not on what covers it. Without a
+    /// selection a margin would take the taps of a button drawn close to the field, such as Send.
+    pub(crate) fn takes_touch(&self, x: f64, y: f64, handles: Option<f64>) -> bool {
+        (self.touch.contains(x, y) || self.area.grow(handles.unwrap_or(0.0)).contains(x, y))
+            && !self.covers.iter().any(|cover| cover.contains(x, y))
+    }
+
+    /// One rectangle per line that chars `start..end` cover, cut to the area, in pieces where
+    /// something covers part of it.
     pub(crate) fn selection_rects(&self, start: usize, end: usize) -> Vec<SelectionRect> {
         let (start, end) = (start.min(end), end.max(start).min(self.chars()));
         let mut lines: Vec<Rect> = Vec::new();
@@ -114,11 +146,18 @@ impl TextLayout {
         lines
             .into_iter()
             .enumerate()
-            .filter_map(|(i, line)| {
-                Some(SelectionRect {
-                    rect: line.intersection(&self.area)?,
-                    contains_start: i == 0,
-                    contains_end: i + 1 == count,
+            .filter_map(|(i, line)| Some((i, line.intersection(&self.area)?)))
+            .flat_map(|(i, line)| {
+                let mut pieces = vec![line];
+                for cover in &self.covers {
+                    pieces = pieces.iter().flat_map(|piece| piece.without(cover)).collect();
+                }
+                // Handles sit at the ends of the line, so a covered end has none.
+                let middle = line.y + line.height / 2.0;
+                pieces.into_iter().map(move |rect| SelectionRect {
+                    rect,
+                    contains_start: i == 0 && rect.contains(line.x, middle),
+                    contains_end: i + 1 == count && rect.contains(line.right(), middle),
                 })
             })
             .collect()
@@ -225,6 +264,8 @@ mod tests {
     fn two_lines() -> TextLayout {
         TextLayout {
             area: rect(0.0, 100.0, 200.0, 40.0),
+            touch: rect(-10.0, 90.0, 220.0, 60.0),
+            covers: Vec::new(),
             boxes: vec![
                 rect(0.0, 100.0, 10.0, 20.0),
                 rect(10.0, 100.0, 10.0, 20.0),
@@ -234,6 +275,47 @@ mod tests {
                 rect(20.0, 120.0, 0.0, 20.0),
             ],
         }
+    }
+
+    #[test]
+    fn touches_on_the_whole_field_are_its_own() {
+        let layout = two_lines();
+        assert!(layout.takes_touch(50.0, 110.0, None), "the text");
+        assert!(layout.takes_touch(-8.0, 95.0, None), "the padding");
+        assert!(!layout.takes_touch(50.0, 155.0, None), "a button under the field");
+        assert!(layout.takes_touch(50.0, 155.0, Some(24.0)), "a handle");
+    }
+
+    #[test]
+    fn touches_on_what_covers_the_field_are_not() {
+        let mut layout = two_lines();
+        layout.covers = vec![rect(100.0, 80.0, 300.0, 40.0)];
+        assert!(!layout.takes_touch(150.0, 110.0, None));
+        assert!(!layout.takes_touch(150.0, 110.0, Some(24.0)));
+        assert!(layout.takes_touch(50.0, 110.0, None), "beside the cover");
+        assert!(layout.takes_touch(150.0, 130.0, None), "below the cover");
+    }
+
+    #[test]
+    fn a_selection_is_drawn_around_what_covers_it() {
+        let mut layout = two_lines();
+        layout.covers = vec![rect(12.0, 90.0, 300.0, 30.0)];
+        let pieces = layout.selection_rects(0, 5);
+        assert_eq!(pieces, [
+            SelectionRect {
+                rect: rect(0.0, 100.0, 12.0, 20.0),
+                contains_start: true,
+                contains_end: false,
+            },
+            SelectionRect {
+                rect: rect(0.0, 120.0, 20.0, 20.0),
+                contains_start: false,
+                contains_end: true,
+            },
+        ]);
+
+        layout.covers = vec![rect(0.0, 90.0, 300.0, 60.0)];
+        assert_eq!(layout.selection_rects(0, 5), []);
     }
 
     #[test]
@@ -254,6 +336,8 @@ mod tests {
     fn past_the_end_of_a_wrapped_line_is_after_its_last_char() {
         let layout = TextLayout {
             area: rect(0.0, 0.0, 20.0, 40.0),
+            touch: rect(0.0, 0.0, 20.0, 40.0),
+            covers: Vec::new(),
             boxes: vec![
                 rect(0.0, 0.0, 10.0, 20.0),
                 rect(10.0, 0.0, 10.0, 20.0),
