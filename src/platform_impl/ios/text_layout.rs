@@ -89,6 +89,10 @@ pub(crate) struct SelectionRect {
     pub contains_end: bool,
 }
 
+/// How wide the caret is. UIKit draws its own caret even where this is 0, and then opens no edit
+/// menu on a tap, so the app leaves the caret to it.
+pub(crate) const CARET_WIDTH: f64 = 2.0;
+
 /// The field's text as drawn: a box for each char, then the caret at the end of the text.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct TextLayout {
@@ -100,6 +104,8 @@ pub(crate) struct TextLayout {
     pub covers: Vec<Rect>,
     /// One more than the chars of the text: the last is the caret after the last char.
     pub boxes: Vec<Rect>,
+    /// The colour of the caret, the handles and the selection, if not the system's.
+    pub tint: Option<[f32; 4]>,
 }
 
 impl TextLayout {
@@ -108,11 +114,10 @@ impl TextLayout {
         self.boxes.len().saturating_sub(1)
     }
 
-    /// The caret before char `index`, or after the text at its end. The app draws its own, and
-    /// UIKit draws one as wide as this says, so it has no width: there is never a second one.
+    /// The caret before char `index`, or after the text at its end.
     pub(crate) fn caret(&self, index: usize) -> Option<Rect> {
         let b = self.boxes.get(index.min(self.chars()))?;
-        Some(Rect { x: b.x, y: b.y, width: 0.0, height: b.height })
+        Some(Rect { x: b.x, y: b.y, width: CARET_WIDTH, height: b.height })
     }
 
     /// Whether the text is somewhere else than in `before`, more than typing moves it.
@@ -129,6 +134,12 @@ impl TextLayout {
     pub(crate) fn takes_touch(&self, x: f64, y: f64, handles: Option<f64>) -> bool {
         (self.touch.contains(x, y) || self.area.grow(handles.unwrap_or(0.0)).contains(x, y))
             && !self.covers.iter().any(|cover| cover.contains(x, y))
+    }
+
+    /// Whether a finger resting at a point got the focus for this field: the field that had it
+    /// `before`, if any, is somewhere else.
+    pub(crate) fn came_under(&self, before: Option<&TextLayout>, x: f64, y: f64) -> bool {
+        self.takes_touch(x, y, None) && !before.is_some_and(|before| before.takes_touch(x, y, None))
     }
 
     /// One rectangle per line that chars `start..end` cover, cut to the area, in pieces where
@@ -274,6 +285,7 @@ mod tests {
                 rect(10.0, 120.0, 10.0, 20.0),
                 rect(20.0, 120.0, 0.0, 20.0),
             ],
+            tint: None,
         }
     }
 
@@ -284,6 +296,18 @@ mod tests {
         assert!(layout.takes_touch(-8.0, 95.0, None), "the padding");
         assert!(!layout.takes_touch(50.0, 155.0, None), "a button under the field");
         assert!(layout.takes_touch(50.0, 155.0, Some(24.0)), "a handle");
+    }
+
+    #[test]
+    fn a_resting_finger_focuses_the_field_under_it() {
+        let here = two_lines();
+        let mut above = two_lines();
+        above.touch.y -= 200.0;
+        above.area.y -= 200.0;
+        assert!(here.came_under(None, 50.0, 110.0), "the first field");
+        assert!(here.came_under(Some(&above), 50.0, 110.0), "the focus came from another");
+        assert!(!here.came_under(Some(&here), 50.0, 110.0), "it had the focus");
+        assert!(!above.came_under(Some(&here), 50.0, 110.0), "the focus went elsewhere");
     }
 
     #[test]
@@ -344,6 +368,7 @@ mod tests {
                 rect(0.0, 20.0, 10.0, 20.0),
                 rect(10.0, 20.0, 0.0, 20.0),
             ],
+            tint: None,
         };
         assert_eq!(layout.closest(19.0, 10.0), 2);
     }
@@ -382,9 +407,9 @@ mod tests {
     #[test]
     fn the_caret_sits_before_its_char_and_after_the_text_at_the_end() {
         let layout = two_lines();
-        assert_eq!(layout.caret(1), Some(rect(10.0, 100.0, 0.0, 20.0)));
-        assert_eq!(layout.caret(5), Some(rect(20.0, 120.0, 0.0, 20.0)));
-        assert_eq!(layout.caret(9), Some(rect(20.0, 120.0, 0.0, 20.0)));
+        assert_eq!(layout.caret(1), Some(rect(10.0, 100.0, CARET_WIDTH, 20.0)));
+        assert_eq!(layout.caret(5), Some(rect(20.0, 120.0, CARET_WIDTH, 20.0)));
+        assert_eq!(layout.caret(9), Some(rect(20.0, 120.0, CARET_WIDTH, 20.0)));
         assert_eq!(TextLayout::default().caret(0), None);
     }
 
