@@ -54,6 +54,8 @@ pub struct WinitViewState {
     announcing: Cell<bool>,
     input_delegate: RefCell<Option<Retained<AnyObject>>>,
     tokenizer: RefCell<Option<Retained<AnyObject>>>,
+    /// The app's turn in which the keyboard last edited the text.
+    edited: Cell<u64>,
     /// Where the app draws the field's text, while UIKit's selection works on it.
     text_layout: RefCell<Option<TextLayout>>,
     text_interaction: RefCell<Option<Retained<UITextInteraction>>>,
@@ -894,6 +896,7 @@ impl WinitView {
 
             keyboard_frame: Cell::new(None),
             ime_purpose: Cell::new(ImePurpose::Normal),
+            edited: Cell::new(0),
             keyboard_observers: RefCell::new(None),
         });
         let this: Retained<Self> = unsafe { msg_send_id![super(this), initWithFrame: frame] };
@@ -1125,6 +1128,9 @@ impl WinitView {
     /// message it cleared, is announced to the keyboard so it reads the context again.
     pub(crate) fn set_surrounding_text(&self, field: Field) {
         let text_before = self.ivars().field.borrow().field().text.clone();
+        if app_state::had_turn_since(self.ivars().edited.get()) {
+            self.ivars().field.borrow_mut().heard();
+        }
         let changed = self.ivars().field.borrow_mut().surrounding(field).is_some();
         // A selection the app made (a long press, a handle) is announced as a selection only.
         let text_changed = changed && self.ivars().field.borrow().field().text != text_before;
@@ -1331,6 +1337,7 @@ impl WinitView {
     }
 
     fn send_ime(&self, events: impl IntoIterator<Item = Ime>) {
+        self.ivars().edited.set(app_state::turn());
         let Some(window) = self.window() else { return };
         let window_id = RootWindowId(window.id());
         let mtm = MainThreadMarker::from(self);
@@ -1347,6 +1354,7 @@ impl WinitView {
     }
 
     fn handle_insert_text(&self, text: &NSString) {
+        self.ivars().edited.set(app_state::turn());
         let window = self.window().unwrap();
         let window_id = RootWindowId(window.id());
         let mtm = MainThreadMarker::new().unwrap();
@@ -1397,6 +1405,7 @@ impl WinitView {
     }
 
     fn handle_delete_backward(&self) {
+        self.ivars().edited.set(app_state::turn());
         let window = self.window().unwrap();
         let window_id = RootWindowId(window.id());
         let mtm = MainThreadMarker::new().unwrap();

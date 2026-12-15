@@ -41,6 +41,8 @@ pub(crate) struct ImeText {
     preedit: Option<(String, usize)>,
     /// Fields the app passes through while it catches up with the edits sent, oldest first.
     sent: Vec<Field>,
+    /// The app has not had its turn with the last edits, so it may report one field repeatedly.
+    unheard: bool,
     /// The count of clears of the keyboard's text that this state started from.
     resets: usize,
     /// Edits from a clear that the next keyboard update sends.
@@ -60,6 +62,7 @@ impl ImeText {
             text: String::new(),
             preedit: None,
             sent: Vec::new(),
+            unheard: false,
             resets: 0,
             pending: Vec::new(),
         }
@@ -179,6 +182,7 @@ impl ImeText {
             edits.push(ImeEdit::Select { cursor, anchor: cursor });
         }
         self.set_committed(Field { text: stable, cursor, anchor: cursor });
+        self.unheard = true;
         edits
     }
 
@@ -196,6 +200,7 @@ impl ImeText {
         }
         let edits = vec![ImeEdit::Select { cursor: field.cursor, anchor: field.anchor }];
         self.set_committed(field);
+        self.unheard = true;
         edits
     }
 
@@ -208,7 +213,8 @@ impl ImeText {
             return None;
         }
         if let Some(seen) = self.sent.iter().position(|sent| *sent == field) {
-            self.sent.drain(..=seen);
+            // A field that moves is reported in each frame, its text the same.
+            self.sent.drain(..seen + usize::from(!self.unheard));
             return None;
         }
 
@@ -220,6 +226,12 @@ impl ImeText {
         self.sent.clear();
         self.committed = field;
         Some((self.text.clone(), selection))
+    }
+
+    /// The app has had its turn with every edit sent so far.
+    #[cfg_attr(not(ios_platform), allow(dead_code))]
+    pub(crate) fn heard(&mut self) {
+        self.unheard = false;
     }
 
     /// Starts from an empty keyboard if the window cleared it `resets` times by now, and
@@ -588,6 +600,47 @@ mod tests {
         assert_eq!(ime.surrounding(field("abc", 3)), None);
         assert_eq!(ime.surrounding(field("", 0)), Some((String::new(), (0, 0))));
         assert_eq!(ime.update("n", 1, None), [commit("n")]);
+    }
+
+    /// The keyboard types and deletes, the app draws with what it has so far, and the app has its
+    /// turn with the edits, in every order.
+    #[test]
+    fn a_late_report_never_takes_a_letter_back() {
+        const STEPS: u32 = 9;
+        for order in 0..4_u32.pow(STEPS) {
+            let mut ime = ImeText::new();
+            let mut app = Field::default();
+            let mut letters = "Heyhello".chars();
+            for step in 0..STEPS {
+                let typed = ime.field().clone();
+                match order / 4_u32.pow(step) % 4 {
+                    0 => {
+                        let letter = letters.next().unwrap_or('o').to_string();
+                        drop(ime.replace(typed.cursor, typed.cursor, &letter));
+                    },
+                    1 => drop(ime.replace(typed.cursor.saturating_sub(1), typed.cursor, "")),
+                    2 => {
+                        assert_eq!(ime.surrounding(app.clone()), None, "order {order}");
+                        assert_eq!(*ime.field(), typed, "order {order}");
+                    },
+                    _ => {
+                        app = typed;
+                        ime.heard();
+                    },
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_the_app_took_back_reaches_the_keyboard_after_its_turn() {
+        let mut ime = ImeText::new();
+        drop(ime.replace(0, 0, "x"));
+        assert_eq!(ime.surrounding(Field::default()), None);
+        assert_eq!(ime.surrounding(Field::default()), None);
+        ime.heard();
+        assert_eq!(ime.surrounding(Field::default()), None);
+        assert_eq!(ime.surrounding(Field::default()), Some((String::new(), (0, 0))));
     }
 
     #[test]
