@@ -9,7 +9,7 @@ use objc2::{
 };
 use objc2_foundation::{
     CGFloat, CGPoint, CGRect, CGSize, MainThreadMarker, NSArray, NSNotification,
-    NSNotificationCenter, NSObject, NSRange, NSSet, NSString, NSValue,
+    NSNotificationCenter, NSObject, NSRange, NSSet, NSString, NSUndoManager, NSValue,
 };
 use objc2_ui_kit::{
     NSValueUIGeometryExtensions, UIColor, UICoordinateSpace, UIEvent, UIForceTouchCapability,
@@ -28,6 +28,7 @@ use super::notification_center::{create_observer, Observers};
 use super::signpost;
 use super::text_input::{MarkedText, TextPosition, TextRange, TextSelectionRect};
 use super::text_layout::{self, TextLayout};
+use super::undo::History;
 use super::vsync_policy::phase_holds;
 use super::window::WinitUIWindow;
 use crate::dpi::PhysicalPosition;
@@ -76,6 +77,8 @@ pub struct WinitViewState {
     hold_menu_up: Cell<bool>,
     /// Whether the last touch to come down closed `hold_menu`.
     closing_touch: Cell<bool>,
+
+    history: RefCell<Option<Retained<History>>>,
 
     // The soft keyboard's frame in screen space while it is shown.
     keyboard_frame: Cell<Option<CGRect>>,
@@ -401,6 +404,31 @@ declare_class!(
             true
         }
 
+        #[method_id(undoManager)]
+        fn undo_manager(&self) -> Option<Retained<NSUndoManager>> {
+            match &*self.ivars().history.borrow() {
+                Some(history) => Some(Retained::into_super(history.clone())),
+                None => unsafe { msg_send_id![super(self), undoManager] },
+            }
+        }
+
+        // A hardware keyboard's Cmd+Z and Cmd+Shift+Z.
+        #[method(undo:)]
+        fn undo(&self, _sender: Option<&AnyObject>) {
+            trace_input!("undo");
+            if let Some(history) = self.history() {
+                unsafe { history.undo() };
+            }
+        }
+
+        #[method(redo:)]
+        fn redo(&self, _sender: Option<&AnyObject>) {
+            trace_input!("redo");
+            if let Some(history) = self.history() {
+                unsafe { history.redo() };
+            }
+        }
+
         // The edit menu's actions, which UIKit shows for the selection while its text
         // interaction is on.
         #[method(canPerformAction:withSender:)]
@@ -413,6 +441,10 @@ declare_class!(
             let secret = self.is_secret();
             if action == sel!(cut:) || action == sel!(copy:) {
                 editing && selected && !secret
+            } else if action == sel!(undo:) {
+                self.history().is_some_and(|history| unsafe { history.canUndo() })
+            } else if action == sel!(redo:) {
+                self.history().is_some_and(|history| unsafe { history.canRedo() })
             } else if action == sel!(paste:) {
                 editing && unsafe { UIPasteboard::generalPasteboard().hasStrings() }
             } else if action == sel!(selectAll:) {
@@ -960,6 +992,7 @@ impl WinitView {
             hold_menu: RefCell::new(None),
             hold_menu_up: Cell::new(false),
             closing_touch: Cell::new(false),
+            history: RefCell::new(None),
 
             keyboard_frame: Cell::new(None),
             ime_purpose: Cell::new(ImePurpose::Normal),
@@ -1225,6 +1258,29 @@ impl WinitView {
         {
             unsafe { self.reloadInputViews() };
         }
+    }
+
+    /// Takes whether the app's focused field can undo and redo.
+    pub(crate) fn set_ime_history(&self, can_undo: bool, can_redo: bool) {
+        self.ivars()
+            .history
+            .borrow_mut()
+            .get_or_insert_with(|| History::new(MainThreadMarker::from(self), self))
+            .set(can_undo, can_redo);
+    }
+
+    fn history(&self) -> Option<Retained<History>> {
+        self.ivars().history.borrow().clone()
+    }
+
+    /// Asks the app for a step in its history. The app then announces its text as changed.
+    pub(super) fn step_history(&self, key: NamedKey) {
+        trace_input!("history {key:?}");
+        let marked = self.ivars().marked_text.borrow().text.clone();
+        if !marked.is_empty() {
+            self.commit(marked);
+        }
+        self.press_key(key, PhysicalKey::Unidentified(NativeKeyCode::Unidentified));
     }
 
     /// Turns UIKit's own selection on for the field drawn at `layout`, or off. The layout
@@ -1629,8 +1685,13 @@ impl WinitView {
     }
 
     fn handle_delete_backward(&self) {
-        self.close_edit_menu();
         self.ivars().edited.set(app_state::turn());
+        self.press_key(NamedKey::Backspace, PhysicalKey::Code(KeyCode::Backspace));
+    }
+
+    /// Presses and releases a key that types nothing.
+    fn press_key(&self, key: NamedKey, physical_key: PhysicalKey) {
+        self.close_edit_menu();
         let window = self.window().unwrap();
         let window_id = RootWindowId(window.id());
         let mtm = MainThreadMarker::new().unwrap();
@@ -1643,8 +1704,8 @@ impl WinitView {
                         device_id: DEVICE_ID,
                         event: KeyEvent {
                             state,
-                            logical_key: Key::Named(NamedKey::Backspace),
-                            physical_key: PhysicalKey::Code(KeyCode::Backspace),
+                            logical_key: Key::Named(key),
+                            physical_key,
                             platform_specific: KeyEventExtra {},
                             repeat: false,
                             location: KeyLocation::Standard,

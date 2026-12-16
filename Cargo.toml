@@ -191,6 +191,7 @@ features = [
     "block2",
     "dispatch",
     "NSArray",
+    "NSBundle",
     "NSDictionary",
     "NSRange",
     "NSEnumerator",
@@ -202,6 +203,7 @@ features = [
     "NSProcessInfo",
     "NSThread",
     "NSSet",
+    "NSUndoManager",
     "NSValue",
 ]
 
