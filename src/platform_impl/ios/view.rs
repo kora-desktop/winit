@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{class, declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2::{
+    class, declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass,
+};
 use objc2_foundation::{
     CGFloat, CGPoint, CGRect, CGSize, MainThreadMarker, NSArray, NSNotification,
     NSNotificationCenter, NSObject, NSRange, NSSet, NSString, NSValue,
@@ -71,6 +73,9 @@ pub struct WinitViewState {
     menu_opened: Cell<Option<Instant>>,
     /// The edit menu after a hold: UIKit's own shows none that it did not open itself.
     hold_menu: RefCell<Option<Retained<AnyObject>>>,
+    hold_menu_up: Cell<bool>,
+    /// Whether the last touch to come down closed `hold_menu`.
+    closing_touch: Cell<bool>,
 
     // The soft keyboard's frame in screen space while it is shown.
     keyboard_frame: Cell<Option<CGRect>>,
@@ -213,6 +218,7 @@ declare_class!(
         fn touches_began(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
             self.cancel_edit_menu();
             self.ivars().held_to_focus.set(None);
+            self.ivars().closing_touch.set(self.ivars().hold_menu_up.take());
             let only = touches.iter().next().filter(|_| touches.count() == 1);
             self.ivars()
                 .touched_at
@@ -428,7 +434,7 @@ declare_class!(
         fn cut(&self, _sender: Option<&AnyObject>) {
             trace_input!("cut");
             if self.copy_selection() {
-                self.commit(String::new());
+                self.commit_announced(String::new());
             }
         }
 
@@ -438,7 +444,7 @@ declare_class!(
             let text = unsafe { UIPasteboard::generalPasteboard().string() };
             trace_input!("paste {:?}", text.as_ref().map(|text| text.len()));
             if let Some(text) = text {
-                self.commit(text.to_string());
+                self.commit_announced(text.to_string());
             }
         }
 
@@ -447,6 +453,13 @@ declare_class!(
             trace_input!("selectAll");
             let len = self.ivars().field.borrow().field().text.len();
             self.select_announced(len, 0);
+        }
+
+        // `hold_menu` asks its delegate, this view.
+        #[method(editMenuInteraction:willDismissMenuForConfiguration:animator:)]
+        fn hold_menu_will_close(&self, _menu: &AnyObject, _configuration: &AnyObject, _animator: &AnyObject) {
+            trace_input!("the edit menu closes");
+            self.ivars().hold_menu_up.set(false);
         }
 
         #[method(winitOpenEditMenu)]
@@ -888,9 +901,13 @@ declare_class!(
         #[method(interactionShouldBegin:atPoint:)]
         fn interaction_should_begin(&self, _interaction: &UITextInteraction, point: CGPoint) -> bool {
             let (start, end) = self.document().selection16();
+            // UIKit opens a menu for a tap that leaves the caret where it was, unless the tap
+            // closed one, and it does not know of `hold_menu`. Such a tap has no more to do.
+            let tap = self.ivars().touched_at.get().is_some_and(|(at, _)| at.elapsed() < HOLD);
+            let closes_only = tap && self.ivars().closing_touch.get() && self.tap_keeps_caret(point);
             let reach = if start == end { None } else { Some(HANDLE_REACH) };
             let layout = self.ivars().text_layout.borrow();
-            let begin = layout
+            let begin = !closes_only && layout
                 .as_ref()
                 .is_some_and(|layout| layout.takes_touch(point.x as _, point.y as _, reach));
             trace_input!("interactionShouldBegin at {:?}: {begin}", (point.x, point.y));
@@ -941,6 +958,8 @@ impl WinitView {
             menu_due: Cell::new(false),
             menu_opened: Cell::new(None),
             hold_menu: RefCell::new(None),
+            hold_menu_up: Cell::new(false),
+            closing_touch: Cell::new(false),
 
             keyboard_frame: Cell::new(None),
             ime_purpose: Cell::new(ImePurpose::Normal),
@@ -1385,20 +1404,22 @@ impl WinitView {
             return;
         };
         trace_input!("open the edit menu");
+        self.ivars().hold_menu_up.set(true);
         self.ivars().menu_opened.set(Some(Instant::now()));
         let at = CGPoint { x: (caret.x + caret.width / 2.0) as _, y: caret.y as _ };
         let none: Option<&AnyObject> = None;
         let mut hold_menu = self.ivars().hold_menu.borrow_mut();
         let interaction = hold_menu.get_or_insert_with(|| unsafe {
             let interaction: Retained<AnyObject> =
-                msg_send_id![msg_send_id![menu, alloc], initWithDelegate: none];
+                msg_send_id![msg_send_id![menu, alloc], initWithDelegate: self];
             let _: () = msg_send![self, addInteraction: &*interaction];
             interaction
         });
         unsafe {
             let configuration: Retained<AnyObject> =
                 msg_send_id![configuration, configurationWithIdentifier: none, sourcePoint: at];
-            let _: () = msg_send![&**interaction, presentEditMenuWithConfiguration: &*configuration];
+            let _: () =
+                msg_send![&**interaction, presentEditMenuWithConfiguration: &*configuration];
         }
     }
 
@@ -1434,6 +1455,25 @@ impl WinitView {
         [1isize, 0].into_iter().find_map(|direction| unsafe {
             msg_send_id![&tokenizer, rangeEnclosingPosition: &*caret, withGranularity: 1isize, inDirection: direction]
         })
+    }
+
+    /// Whether a tap at `point` leaves the caret where it is: UIKit puts it at the end of the
+    /// tapped word, or at the start for a tap on the first letter.
+    fn tap_keeps_caret(&self, point: CGPoint) -> bool {
+        let caret = self.document().selection16().0;
+        let tapped = self.with_layout(|layout, text| {
+            text_layout::offset16(text, layout.closest(point.x as _, point.y as _))
+        });
+        let word = self.word_at_caret().map(|word| TextRange::offsets(&word));
+        match (tapped, word) {
+            (Some(tapped), _) if tapped == caret => true,
+            (Some(tapped), Some((start, end))) => {
+                let (start, end) = (start as usize, end as usize);
+                caret == end && (start + 1..end).contains(&tapped)
+                    || caret == start && tapped == start + 1
+            },
+            _ => false,
+        }
     }
 
     /// Moves the selection for a menu action (Select All, Select) and tells UIKit's input
@@ -1499,6 +1539,24 @@ impl WinitView {
 
         let clear = had_marked.then_some(Ime::Preedit(String::new(), None));
         self.send_ime(clear.into_iter().chain([Ime::Commit(text)]));
+    }
+
+    /// Commits text the keyboard did not type. Told nothing, UIKit keeps its caret and its
+    /// keyboard on the text from before.
+    fn commit_announced(&self, text: String) {
+        let delegate = self.ivars().input_delegate.borrow().clone();
+        let Some(delegate) = delegate else { return self.commit(text) };
+        unsafe {
+            self.ivars().announcing.set(true);
+            let _: () = msg_send![&delegate, selectionWillChange: self];
+            let _: () = msg_send![&delegate, textWillChange: self];
+        }
+        self.commit(text);
+        unsafe {
+            let _: () = msg_send![&delegate, textDidChange: self];
+            let _: () = msg_send![&delegate, selectionDidChange: self];
+            self.ivars().announcing.set(false);
+        }
     }
 
     fn send_ime(&self, events: impl IntoIterator<Item = Ime>) {
