@@ -1911,6 +1911,9 @@ pub struct ImeTextLayout {
     /// the last char: one more box than the text has chars. A line break's box is the caret
     /// at the end of its line, and a char out of sight may have an empty box beyond `area`.
     pub boxes: Vec<ImeRect>,
+    /// The colour, as red, green, blue and alpha from 0 to 1, of what the platform draws in the
+    /// field: the caret, the handles and the selection. `None` is the platform's own.
+    pub tint: Option<[f32; 4]>,
 }
 
 /// A rectangle in a window, for [`ImeTextLayout`].
