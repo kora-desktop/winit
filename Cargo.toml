@@ -205,6 +205,10 @@ features = [
     "NSSet",
     "NSUndoManager",
     "NSValue",
+    "NSError",
+    "NSItemProvider",
+    "NSProgress",
+    "NSURL",
 ]
 
 [target.'cfg(target_os = "ios")'.dependencies.objc2-ui-kit]

@@ -25,12 +25,12 @@ use objc2_ui_kit::{
 
 use super::app_state::{self, EventWrapper};
 use super::notification_center::{create_observer, Observers};
-use super::signpost;
 use super::text_input::{MarkedText, TextPosition, TextRange, TextSelectionRect};
 use super::text_layout::{self, TextLayout};
 use super::undo::History;
 use super::vsync_policy::phase_holds;
 use super::window::WinitUIWindow;
+use super::{paste, signpost};
 use crate::dpi::PhysicalPosition;
 use crate::event::{ElementState, Event, Force, Ime, KeyEvent, Touch, TouchPhase, WindowEvent};
 use crate::keyboard::{Key, KeyCode, KeyLocation, NamedKey, NativeKeyCode, PhysicalKey};
@@ -79,6 +79,8 @@ pub struct WinitViewState {
     closing_touch: Cell<bool>,
 
     history: RefCell<Option<Retained<History>>>,
+    /// Whether the app's focused field takes pasted pictures and files.
+    takes_files: Cell<bool>,
 
     // The soft keyboard's frame in screen space while it is shown.
     keyboard_frame: Cell<Option<CGRect>>,
@@ -446,7 +448,8 @@ declare_class!(
             } else if action == sel!(redo:) {
                 self.history().is_some_and(|history| unsafe { history.canRedo() })
             } else if action == sel!(paste:) {
-                editing && unsafe { UIPasteboard::generalPasteboard().hasStrings() }
+                let files = self.ivars().takes_files.get() && paste::has_files();
+                editing && (files || unsafe { UIPasteboard::generalPasteboard().hasStrings() })
             } else if action == sel!(selectAll:) {
                 editing && !field.text.is_empty() && !all
             } else if action == sel!(select:) {
@@ -473,11 +476,25 @@ declare_class!(
         // Reading the pasteboard for the edit menu's Paste needs no permission from the user.
         #[method(paste:)]
         fn paste(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().takes_files.get() && paste::has_files() {
+                trace_input!("paste files");
+                return paste::drop_files(&self.retain());
+            }
             let text = unsafe { UIPasteboard::generalPasteboard().string() };
             trace_input!("paste {:?}", text.as_ref().map(|text| text.len()));
             if let Some(text) = text {
                 self.commit_announced(text.to_string());
             }
+        }
+
+        #[method(winitPasted:)]
+        fn pasted(&self, path: &NSString) {
+            let Some(window) = self.window() else { return };
+            let event = EventWrapper::StaticEvent(Event::WindowEvent {
+                window_id: RootWindowId(window.id()),
+                event: WindowEvent::DroppedFile(path.to_string().into()),
+            });
+            app_state::handle_nonuser_event(MainThreadMarker::from(self), event);
         }
 
         #[method(selectAll:)]
@@ -993,6 +1010,7 @@ impl WinitView {
             hold_menu_up: Cell::new(false),
             closing_touch: Cell::new(false),
             history: RefCell::new(None),
+            takes_files: Cell::new(false),
 
             keyboard_frame: Cell::new(None),
             ime_purpose: Cell::new(ImePurpose::Normal),
@@ -1267,6 +1285,10 @@ impl WinitView {
             .borrow_mut()
             .get_or_insert_with(|| History::new(MainThreadMarker::from(self), self))
             .set(can_undo, can_redo);
+    }
+
+    pub(crate) fn set_ime_takes_files(&self, takes_files: bool) {
+        self.ivars().takes_files.set(takes_files);
     }
 
     fn history(&self) -> Option<Retained<History>> {
