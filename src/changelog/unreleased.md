@@ -53,6 +53,8 @@ changelog entry.
 - On iOS and Android, `Window::theme()` and `ActiveEventLoop::system_theme()` tell the phone's light
   or dark mode, and `WindowEvent::ThemeChanged` each change of it. On iOS 16 and earlier a change
   is told when the app comes back to the front.
+- Add `ImeTextLayout::tint`, the colour of the caret, the handles and the selection. UIKit draws all
+  three on iOS while the field tells its layout, so the app must draw none of them.
 - On iOS, add `WindowExtIOS::frame_time()`, when the frame of the current redraw reaches the screen.
 - On Wayland, send `WindowEvent::Occluded` when the compositor suspends or resumes the window.
 - On Wayland, add `WindowExtWayland::kora_identity()` and `WindowEvent::IdentityChanged`
@@ -73,8 +75,9 @@ changelog entry.
 
 - On Android, a tap in a focused text field brings the soft keyboard back after Back, a gesture
   or another app hid it.
-- On iOS, close the edit menu when the field's text moves, and never draw UIKit's caret beside the
-  app's own.
+- On iOS, close the edit menu when the field's text moves or the user types, and open it when a
+  hold ends at the caret and on a tap on the caret, as in UIKit's own fields.
+- On iOS, a password field offers neither Copy nor Cut.
 - On macOS, fix crash on macOS 26 by using objc2's `relax-sign-encoding` feature.
 - On Wayland, keep one drag-and-drop data device and one text input per seat when a
   mouse or keyboard is unplugged and plugged back in, and cancel the touches still down
