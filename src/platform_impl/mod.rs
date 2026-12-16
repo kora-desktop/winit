@@ -35,6 +35,10 @@ mod orbital;
 #[cfg(all(test, not(ios_platform)))]
 #[path = "ios/text_layout.rs"]
 mod text_layout;
+// How a pasted file is kept; its tests run on any host.
+#[cfg(all(test, not(ios_platform)))]
+#[path = "ios/pasted_file.rs"]
+mod ios_pasted_file;
 // When the display link keeps running and when it pauses; its tests run on any host.
 #[cfg(all(test, not(ios_platform)))]
 #[path = "ios/vsync_policy.rs"]
