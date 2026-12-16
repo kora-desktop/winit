@@ -1464,6 +1464,28 @@ impl Window {
         let _ = (can_undo, can_redo);
     }
 
+    /// Tells the platform whether the focused field takes pasted pictures and files.
+    ///
+    /// Each arrives as a [`WindowEvent::DroppedFile`] with the path of a copy in the app's
+    /// temporary folder. When the clipboard holds text too, the text is pasted instead.
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **iOS:** The edit menu then offers Paste for them.
+    /// - **Others:** Unsupported.
+    ///
+    /// [`WindowEvent::DroppedFile`]: crate::event::WindowEvent::DroppedFile
+    #[inline]
+    pub fn set_ime_takes_files(&self, takes_files: bool) {
+        let _span =
+            tracing::debug_span!("winit::Window::set_ime_takes_files", takes_files).entered();
+
+        #[cfg(ios_platform)]
+        self.window.maybe_queue_on_main(move |w| w.set_ime_takes_files(takes_files));
+        #[cfg(not(ios_platform))]
+        let _ = takes_files;
+    }
+
     /// Tells the platform where the focused field draws the text last passed to
     /// [`Window::set_ime_surrounding_text`], so the platform's own selection can work on it:
     /// a long press selects a word, handles and a magnifier move its ends, and the system's
