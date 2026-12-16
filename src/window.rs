@@ -1439,6 +1439,31 @@ impl Window {
         let _ = surrounding;
     }
 
+    /// Tells the platform whether the focused field has an edit to undo and one to redo, so the
+    /// platform's own ways to do that work on the field's history. Call it when either changes.
+    ///
+    /// What the user asks for arrives as a press and a release of [`NamedKey::Undo`] or
+    /// [`NamedKey::Redo`].
+    ///
+    /// ## Platform-specific
+    ///
+    /// - **iOS:** For shaking the phone, the three-finger gestures and <kbd>Cmd</kbd>+<kbd>Z</kbd>
+    ///   on a hardware keyboard. Without an edit iOS shows nothing.
+    /// - **Others:** Unsupported.
+    ///
+    /// [`NamedKey::Undo`]: crate::keyboard::NamedKey::Undo
+    /// [`NamedKey::Redo`]: crate::keyboard::NamedKey::Redo
+    #[inline]
+    pub fn set_ime_history(&self, can_undo: bool, can_redo: bool) {
+        let _span =
+            tracing::debug_span!("winit::Window::set_ime_history", can_undo, can_redo).entered();
+
+        #[cfg(ios_platform)]
+        self.window.maybe_queue_on_main(move |w| w.set_ime_history(can_undo, can_redo));
+        #[cfg(not(ios_platform))]
+        let _ = (can_undo, can_redo);
+    }
+
     /// Tells the platform where the focused field draws the text last passed to
     /// [`Window::set_ime_surrounding_text`], so the platform's own selection can work on it:
     /// a long press selects a word, handles and a magnifier move its ends, and the system's

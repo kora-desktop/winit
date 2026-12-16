@@ -50,6 +50,8 @@ changelog entry.
 - On Android, add `platform::android::set_touch_resampling`, which places a moving finger where it
   was 5 ms before each frame's vsync, so what follows it moves evenly. Off by default.
   `platform::android::touch_time()` tells the time each place stands for, to read speeds from.
+- Add `Window::set_ime_history`, which tells whether the focused field can undo and redo. On iOS a
+  shake, the three-finger gestures and Cmd+Z then arrive as `NamedKey::Undo` and `NamedKey::Redo`.
 - On iOS and Android, `Window::theme()` and `ActiveEventLoop::system_theme()` tell the phone's light
   or dark mode, and `WindowEvent::ThemeChanged` each change of it. On iOS 16 and earlier a change
   is told when the app comes back to the front.
