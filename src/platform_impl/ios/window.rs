@@ -444,6 +444,10 @@ impl Inner {
         self.view.set_ime_history(can_undo, can_redo);
     }
 
+    pub fn set_ime_takes_files(&self, takes_files: bool) {
+        self.view.set_ime_takes_files(takes_files);
+    }
+
     pub fn set_ime_purpose(&self, purpose: ImePurpose) {
         self.view.set_ime_purpose(purpose);
     }
