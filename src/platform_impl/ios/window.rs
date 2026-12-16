@@ -440,6 +440,10 @@ impl Inner {
         }));
     }
 
+    pub fn set_ime_history(&self, can_undo: bool, can_redo: bool) {
+        self.view.set_ime_history(can_undo, can_redo);
+    }
+
     pub fn set_ime_purpose(&self, purpose: ImePurpose) {
         self.view.set_ime_purpose(purpose);
     }
