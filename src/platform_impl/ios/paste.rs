@@ -3,7 +3,8 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{env, fs, io, process};
+use std::sync::Once;
+use std::{env, fs, io};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -81,7 +82,11 @@ fn files() -> Vec<(Retained<NSItemProvider>, &'static str)> {
 fn keep(file: &Path, name: &str) -> io::Result<PathBuf> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let next = NEXT.fetch_add(1, Ordering::Relaxed);
-    let folder = env::temp_dir().join(format!("pasted-{}-{next}", process::id()));
+    let pasted = env::temp_dir().join("winit-pasted");
+    // What an earlier run of the app left there.
+    static EMPTIED: Once = Once::new();
+    EMPTIED.call_once(|| drop(fs::remove_dir_all(&pasted)));
+    let folder = pasted.join(next.to_string());
     fs::create_dir_all(&folder)?;
     let mut name = name.replace('/', "-");
     if let Some(extension) = file.extension().and_then(OsStr::to_str) {
