@@ -1,6 +1,5 @@
-//! Pasted pictures and files. Each arrives as a file dropped on the window: a copy of the app's
-//! own.
-use std::ffi::OsStr;
+//! Pasted pictures and files. Each arrives as a file dropped on the window: the app's own
+//! copy, linked where it can be.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Once;
@@ -12,6 +11,7 @@ use objc2::{msg_send, sel};
 use objc2_foundation::{NSError, NSItemProvider, NSString, NSURL};
 use objc2_ui_kit::UIPasteboard;
 
+use super::pasted_file;
 use super::view::WinitView;
 
 /// Whether the pasteboard holds pictures or files, and no text to paste instead. Only its types
@@ -78,7 +78,7 @@ fn files() -> Vec<(Retained<NSItemProvider>, &'static str)> {
         .collect()
 }
 
-/// Copies a file into a new folder of the app's temporary one, as `name` with its own extension.
+/// Keeps a pasted file in a new folder of the app's temporary one, as `name`.
 fn keep(file: &Path, name: &str) -> io::Result<PathBuf> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let next = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -86,15 +86,5 @@ fn keep(file: &Path, name: &str) -> io::Result<PathBuf> {
     // What an earlier run of the app left there.
     static EMPTIED: Once = Once::new();
     EMPTIED.call_once(|| drop(fs::remove_dir_all(&pasted)));
-    let folder = pasted.join(next.to_string());
-    fs::create_dir_all(&folder)?;
-    let mut name = name.replace('/', "-");
-    if let Some(extension) = file.extension().and_then(OsStr::to_str) {
-        if Path::new(&name).extension() != Some(OsStr::new(extension)) {
-            name = format!("{name}.{extension}");
-        }
-    }
-    let kept = folder.join(name);
-    fs::copy(file, &kept)?;
-    Ok(kept)
+    pasted_file::keep(file, &pasted.join(next.to_string()), name)
 }
