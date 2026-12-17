@@ -67,4 +67,21 @@ mod tests {
         assert_eq!(fs::read(&kept).unwrap(), b"%PDF");
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn a_file_that_cannot_be_linked_is_copied() {
+        let dir = scratch("copy");
+        let given = dir.join("x.png");
+        fs::write(&given, b"picture").unwrap();
+        // A link cannot replace a file, as it cannot cross to another disk: both copy instead.
+        let folder = dir.join("2");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("Holiday.png"), b"older").unwrap();
+
+        let kept = keep(&given, &folder, "Holiday").unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), b"picture");
+        fs::remove_file(&given).unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), b"picture");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
