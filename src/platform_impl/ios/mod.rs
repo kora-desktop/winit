@@ -6,6 +6,7 @@ mod event_loop;
 mod monitor;
 mod notification_center;
 mod paste;
+mod pasted_file;
 mod signpost;
 mod text_input;
 pub(crate) mod text_layout;
