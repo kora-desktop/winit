@@ -170,6 +170,68 @@ pub trait WindowExtAndroid {
     /// `None` when no vsync was behind the redraw: the first after a rest, which is drawn at
     /// once, and every redraw where the system has no choreographer (before API 29).
     fn frame_time(&self) -> Option<std::time::Instant>;
+
+    /// The refreshes the display offered at its latest vsync, from Android's frame timeline
+    /// (API 33), for telling the display which refresh a frame is for. `None` before API 33,
+    /// with pacing off, and until the first vsync. They are not renewed while no redraws run, so
+    /// read [`FrameTimelines::frame_time`] to tell how old they are.
+    fn frame_timelines(&self) -> Option<FrameTimelines>;
+}
+
+/// A display refresh that a frame can be shown at, from Android's frame timeline. Times are
+/// `CLOCK_MONOTONIC` nanoseconds, the clock of `VK_GOOGLE_display_timing` and
+/// `eglPresentationTimeANDROID`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameTimeline {
+    /// The choreographer's id of the vsync this refresh belongs to.
+    pub vsync_id: i64,
+    /// When a frame for this refresh is expected to be on the display.
+    pub expected_presentation_time: i64,
+    /// When a frame must reach the compositor to be shown at this refresh.
+    pub deadline: i64,
+}
+
+/// The frame timelines of one vsync, earliest refresh first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameTimelines {
+    frame_time: i64,
+    preferred: usize,
+    len: usize,
+    timelines: [FrameTimeline; FrameTimelines::CAPACITY],
+}
+
+impl FrameTimelines {
+    /// The most timelines kept: Android offers up to 7.
+    pub const CAPACITY: usize = 8;
+
+    /// Keeps the first [`Self::CAPACITY`] of `timelines`.
+    pub fn new(
+        frame_time: i64,
+        preferred: usize,
+        timelines: impl IntoIterator<Item = FrameTimeline>,
+    ) -> Self {
+        let mut this = Self { frame_time, preferred, ..Self::default() };
+        for timeline in timelines.into_iter().take(Self::CAPACITY) {
+            this.timelines[this.len] = timeline;
+            this.len += 1;
+        }
+        this
+    }
+
+    /// The vsync's time, in `CLOCK_MONOTONIC` nanoseconds.
+    pub fn frame_time(&self) -> i64 {
+        self.frame_time
+    }
+
+    /// The refreshes, earliest first.
+    pub fn timelines(&self) -> &[FrameTimeline] {
+        &self.timelines[..self.len]
+    }
+
+    /// The refresh the system expects a frame begun at this vsync to make.
+    pub fn preferred(&self) -> Option<FrameTimeline> {
+        self.timelines().get(self.preferred).copied()
+    }
 }
 
 /// Distances from each edge of a window, in physical pixels.
@@ -200,6 +262,10 @@ impl WindowExtAndroid for Window {
 
     fn frame_time(&self) -> Option<std::time::Instant> {
         self.window.frame_time()
+    }
+
+    fn frame_timelines(&self) -> Option<FrameTimelines> {
+        self.window.frame_timelines()
     }
 }
 

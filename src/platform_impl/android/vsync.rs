@@ -43,6 +43,7 @@ use ndk::looper::{ForeignLooper, ThreadLooper};
 use ndk::native_window::NativeWindow;
 
 use super::{refresh_rate, SharedFlagSetter};
+use crate::platform::android::{FrameTimeline as AndroidFrameTimeline, FrameTimelines};
 use crate::platform_impl::android_fast::{Follow, Touched};
 use crate::platform_impl::android_pacer::{
     drawn_vsync, near_period, Asked, DrawNow, Gaps, Pacer, Slots, Vsync,
@@ -112,6 +113,7 @@ struct Timelines {
     preferred: FrameDataCount,
     presented: FrameTimeline,
     deadline: FrameTimeline,
+    vsync_id: FrameTimeline,
 }
 
 impl Timelines {
@@ -138,6 +140,9 @@ impl Timelines {
                 )?),
                 deadline: std::mem::transmute::<*mut c_void, FrameTimeline>(symbol(
                     c"AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos",
+                )?),
+                vsync_id: std::mem::transmute::<*mut c_void, FrameTimeline>(symbol(
+                    c"AChoreographerFrameCallbackData_getFrameTimelineVsyncId",
                 )?),
             })
         }
@@ -198,6 +203,8 @@ struct Shared {
     lags: Mutex<Vec<u32>>,
     touched: Mutex<Touched>,
     surface: Mutex<Surface>,
+    /// The frame timelines of the last vsync callback.
+    timelines: Mutex<Option<FrameTimelines>>,
     app: AndroidApp,
 }
 
@@ -271,6 +278,7 @@ impl VsyncHandle {
             lags: Mutex::new(Vec::new()),
             touched: Mutex::new(Touched::new()),
             surface: Mutex::new(Surface::default()),
+            timelines: Mutex::new(None),
             app: app.clone(),
         });
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -349,6 +357,11 @@ impl VsyncHandle {
                 Instant::now().checked_sub(Duration::from_nanos(ago))
             },
         }
+    }
+
+    /// The frame timelines of the last vsync callback.
+    pub(crate) fn frame_timelines(&self) -> Option<FrameTimelines> {
+        *self.shared.timelines.lock().unwrap()
     }
 
     /// The vsync of the redraw last let through, in `CLOCK_MONOTONIC` nanoseconds, or for a
@@ -840,7 +853,29 @@ unsafe extern "C" fn on_vsync(frame: *const c_void, data: *mut c_void) {
     // Posted only with the frame timeline functions.
     let Some(timelines) = context.functions.timelines else { return };
     let (at, slots) = unsafe { ((timelines.frame_time)(frame), context.slots(&timelines, frame)) };
+    let offered = unsafe { offered(&timelines, frame, at) };
+    *context.shared.timelines.lock().unwrap() = Some(offered);
     context.vsync(at, slots);
+}
+
+/// The refreshes a vsync callback offers.
+///
+/// # Safety
+///
+/// `data` is the `AChoreographerFrameCallbackData` of a callback that runs.
+unsafe fn offered(timelines: &Timelines, data: *const c_void, frame_time: i64) -> FrameTimelines {
+    let (count, preferred) = unsafe { ((timelines.count)(data), (timelines.preferred)(data)) };
+    FrameTimelines::new(
+        frame_time,
+        preferred,
+        (0..count.min(FrameTimelines::CAPACITY)).map(|index| unsafe {
+            AndroidFrameTimeline {
+                vsync_id: (timelines.vsync_id)(data, index),
+                expected_presentation_time: (timelines.presented)(data, index),
+                deadline: (timelines.deadline)(data, index),
+            }
+        }),
+    )
 }
 
 unsafe extern "C" fn on_refresh_rate(period_nanos: i64, data: *mut c_void) {
