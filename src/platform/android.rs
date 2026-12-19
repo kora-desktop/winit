@@ -171,11 +171,20 @@ pub trait WindowExtAndroid {
     /// once, and every redraw where the system has no choreographer (before API 29).
     fn frame_time(&self) -> Option<std::time::Instant>;
 
-    /// The refreshes the display offered at its latest vsync, from Android's frame timeline
-    /// (API 33), for telling the display which refresh a frame is for. `None` before API 33,
-    /// with pacing off, and until the first vsync. They are not renewed while no redraws run, so
-    /// read [`FrameTimelines::frame_time`] to tell how old they are.
+    /// The refreshes the display offered at the vsync behind the redraw being drawn (or last
+    /// drawn), from Android's frame timeline (API 33), for telling the display which refresh a
+    /// frame is for. A vsync that comes while a redraw is drawn does not change them until the
+    /// next redraw. `None` for a redraw drawn at once (no vsync is behind it), before API 33 and
+    /// with pacing off. Read [`FrameTimelines::frame_time`] to tell how old they are.
     fn frame_timelines(&self) -> Option<FrameTimelines>;
+
+    /// The next vsync draws nothing: a redraw asked for waits for the vsync after it. For an app
+    /// that shows a frame a refresh later than its vsync's timelines give it (as when the frame
+    /// before it was late): the next frame would be shown a refresh late too, and so would every
+    /// frame after it, while the app draws on every vsync. Skipping one vsync brings frames back
+    /// to their own refresh without leaving one without a new frame. A skip asked more than a
+    /// period before the next vsync is dropped. Does nothing with pacing off.
+    fn skip_next_vsync(&self);
 }
 
 /// A display refresh that a frame can be shown at, from Android's frame timeline. Times are
@@ -266,6 +275,10 @@ impl WindowExtAndroid for Window {
 
     fn frame_timelines(&self) -> Option<FrameTimelines> {
         self.window.frame_timelines()
+    }
+
+    fn skip_next_vsync(&self) {
+        self.window.skip_next_vsync()
     }
 }
 

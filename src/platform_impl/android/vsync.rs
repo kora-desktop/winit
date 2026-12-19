@@ -205,6 +205,10 @@ struct Shared {
     surface: Mutex<Surface>,
     /// The frame timelines of the last vsync callback.
     timelines: Mutex<Option<FrameTimelines>>,
+    /// Those of the last vsync that let a redraw through.
+    let_through: Mutex<Option<FrameTimelines>>,
+    /// Those of the vsync behind the redraw being drawn, or last drawn.
+    drawing: Mutex<Option<FrameTimelines>>,
     app: AndroidApp,
 }
 
@@ -279,6 +283,8 @@ impl VsyncHandle {
             touched: Mutex::new(Touched::new()),
             surface: Mutex::new(Surface::default()),
             timelines: Mutex::new(None),
+            let_through: Mutex::new(None),
+            drawing: Mutex::new(None),
             app: app.clone(),
         });
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -327,6 +333,11 @@ impl VsyncHandle {
     pub(crate) fn redraw_began(&self) {
         self.shared.pacer.redraw_began(monotonic_nanos());
         let vsync = self.shared.last_vsync.load(Ordering::Acquire);
+        // A vsync that comes while this redraw is drawn lets the next one through, not this.
+        *self.shared.drawing.lock().unwrap() = match vsync {
+            0 => None,
+            _ => *self.shared.let_through.lock().unwrap(),
+        };
         if vsync == 0 || !self.shared.pacer.running() {
             return;
         }
@@ -359,9 +370,15 @@ impl VsyncHandle {
         }
     }
 
-    /// The frame timelines of the last vsync callback.
+    /// The frame timelines of the vsync behind the redraw being drawn, or last drawn; `None`
+    /// for a redraw drawn at once.
     pub(crate) fn frame_timelines(&self) -> Option<FrameTimelines> {
-        *self.shared.timelines.lock().unwrap()
+        *self.shared.drawing.lock().unwrap()
+    }
+
+    /// The next vsync draws nothing (see [`Pacer::skip_next`]).
+    pub(crate) fn skip_next_vsync(&self) {
+        self.shared.pacer.skip_next(monotonic_nanos());
     }
 
     /// The vsync of the redraw last let through, in `CLOCK_MONOTONIC` nanoseconds, or for a
@@ -690,6 +707,7 @@ impl Context {
         match self.shared.pacer.on_vsync(slots, at) {
             Vsync::Draw => {
                 self.run.set(Some((first, vsyncs + 1, redraws + 1)));
+                *self.shared.let_through.lock().unwrap() = *self.shared.timelines.lock().unwrap();
                 self.last.set(at);
                 self.shared.last_vsync.store(at, Ordering::Release);
                 self.shared.redraw.set();

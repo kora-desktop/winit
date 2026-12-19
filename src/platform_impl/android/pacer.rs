@@ -141,6 +141,8 @@ pub(crate) struct Pacer {
     running: AtomicBool,
     /// The next vsync's frame was drawn ahead of it.
     ahead: AtomicBool,
+    /// When the app asked that the next vsync draw nothing, 0 when it did not.
+    skip: AtomicI64,
     /// When the renderer last queued a frame, [`NEVER`] before it first tells. Written on the
     /// renderer's thread without a lock, and read under `frames`.
     presented: AtomicI64,
@@ -440,6 +442,7 @@ impl Pacer {
             requested: AtomicBool::new(false),
             running: AtomicBool::new(false),
             ahead: AtomicBool::new(false),
+            skip: AtomicI64::new(0),
             presented: AtomicI64::new(NEVER),
             frames: Mutex::new(Frames {
                 margin: MARGIN,
@@ -598,6 +601,23 @@ impl Pacer {
         self.presented.store(time, Ordering::SeqCst);
     }
 
+    /// The next vsync draws nothing, asked at `time`: a redraw asked for waits for the vsync after
+    /// it. An app asks this when it shows its frame a refresh later than the frame's vsync gives
+    /// it, as the next frame would otherwise be shown a refresh late too, and so every frame
+    /// after it. A vsync more than a period after `time` does not skip: the callbacks rested in
+    /// between.
+    pub(crate) fn skip_next(&self, time: i64) {
+        self.skip.store(time.max(1), Ordering::SeqCst);
+    }
+
+    /// Whether the vsync at `time` skips, as asked by [`Pacer::skip_next`].
+    fn skips(&self, frames: &Frames, time: i64) -> bool {
+        let asked = self.skip.swap(0, Ordering::SeqCst);
+        // Without a known period, a vsync up to 50 ms on (20 Hz) is the next one.
+        let period = if frames.longest > 0 { frames.longest } else { 50_000_000 };
+        asked != 0 && time - asked <= period + period / 4
+    }
+
     /// Called at the vsync at `time`, on the vsync thread only. `slots` is `None` where the
     /// system does not tell them and they are not estimated; [`DrawNow::Latch`] then acts as
     /// [`DrawNow::Ahead`], unless [`Pacer::estimate_latches`] was called.
@@ -610,8 +630,9 @@ impl Pacer {
         let mut frames = self.lock();
         frames.vsync(slots);
         frames.at = time;
-        if self.ahead.swap(false, Ordering::SeqCst) || frames.holds(time) {
-            // A request made since the frame drawn now stays marked.
+        let skips = self.skips(&frames, time);
+        if self.ahead.swap(false, Ordering::SeqCst) || frames.holds(time) || skips {
+            // A request made since the frame drawn now, or since the skip, stays marked.
             return Vsync::Wait;
         }
         if self.requested.swap(false, Ordering::SeqCst) {
@@ -790,6 +811,33 @@ mod tests {
             assert_eq!(pacer.on_vsync(None, 0), Vsync::Draw);
             assert!(!pacer.request(), "running vsyncs need no wake-up");
         }
+    }
+
+    #[test]
+    fn a_skipped_vsync_draws_nothing_and_the_one_after_draws() {
+        let pacer = Pacer::new();
+        let display = Display::steady(HZ_120, 0);
+        pacer.request();
+        assert_eq!(pacer.on_vsync(Some(display.slots(0)), display.time(0)), Vsync::Draw);
+        pacer.request();
+        pacer.skip_next(display.time(0) + 5 * MS);
+        assert_eq!(pacer.on_vsync(Some(display.slots(1)), display.time(1)), Vsync::Wait);
+        assert!(pacer.running(), "the callbacks keep running for the request");
+        assert_eq!(pacer.on_vsync(Some(display.slots(2)), display.time(2)), Vsync::Draw);
+        pacer.request();
+        assert_eq!(pacer.on_vsync(Some(display.slots(3)), display.time(3)), Vsync::Draw);
+    }
+
+    #[test]
+    fn a_skip_asked_more_than_a_period_before_the_vsync_is_forgotten() {
+        let pacer = Pacer::new();
+        let display = Display::steady(HZ_120, 0);
+        pacer.request();
+        assert_eq!(pacer.on_vsync(Some(display.slots(0)), display.time(0)), Vsync::Draw);
+        pacer.skip_next(display.time(0) + 5 * MS);
+        pacer.request();
+        // The vsync after the skip was asked comes three periods later: the callbacks rested.
+        assert_eq!(pacer.on_vsync(Some(display.slots(3)), display.time(3)), Vsync::Draw);
     }
 
     #[test]
