@@ -272,6 +272,20 @@ impl PopupPadding {
     }
 }
 
+/// Where a popup's surface is from its parent's surface, given `position`, where xdg-shell says
+/// its window geometry is from its parent's window geometry, and the padding each surface has
+/// around its geometry (`None` for a parent that is a toplevel, whose geometry starts at its
+/// surface's origin).
+pub fn surface_offset(
+    position: (i32, i32),
+    padding: Option<PopupPadding>,
+    parent: Option<PopupPadding>,
+) -> (i32, i32) {
+    let padding = padding.unwrap_or_default();
+    let parent = parent.unwrap_or_default();
+    (position.0 - padding.left + parent.left, position.1 - padding.top + parent.top)
+}
+
 /// The card on a `size` surface with `padding` around it, as surface-local `(x, y, width,
 /// height)`: the window geometry, the region blurred behind it, and on a padded surface the input
 /// region.
@@ -534,8 +548,9 @@ pub(crate) fn holds_topmost_grab(
 /// Popup event sent to the application.
 #[derive(Debug, Clone)]
 pub enum PopupEvent {
-    /// Popup has been configured and is ready for content.
-    Configure { id: PopupId, width: u32, height: u32 },
+    /// Popup has been configured and is ready for content. `x` and `y` are where the compositor
+    /// put the popup's surface, from the origin of its parent's surface, in logical pixels.
+    Configure { id: PopupId, width: u32, height: u32, x: i32, y: i32 },
     /// Popup was dismissed (closed by compositor or user clicking outside), or
     /// destroyed because a popup it was parented to was.
     Done { id: PopupId },
@@ -556,7 +571,7 @@ pub enum PopupEvent {
 mod tests {
     use super::{
         card_rect, holds_topmost_grab, plan_destroy_tree, release_dismissed, subtree_leaf_first,
-        DismissedPopup, PopupId, PopupPadding,
+        surface_offset, DismissedPopup, PopupId, PopupPadding,
     };
 
     // A context menu measured with an Open and an Open With row, which then
@@ -705,5 +720,16 @@ mod tests {
         );
         assert_eq!(plan.destroy, ids(&[2, 1]));
         assert_eq!(plan.held, ids(&[3]));
+    }
+
+    #[test]
+    fn a_popup_is_placed_by_its_surface_not_its_card() {
+        let padded = Some(PopupPadding { left: 12, top: 8, right: 12, bottom: 16 });
+
+        // On a toplevel, a shadowed card at (100, 40) has its surface up and left of it.
+        assert_eq!(surface_offset((100, 40), padded, None), (88, 32));
+        // On a padded parent, the card's place counts from the parent's card.
+        assert_eq!(surface_offset((190, 24), None, padded), (202, 32));
+        assert_eq!(surface_offset((5, 6), None, None), (5, 6));
     }
 }
