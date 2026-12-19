@@ -49,8 +49,8 @@ use crate::platform_impl::wayland::types::xdg_activation::XdgActivationState;
 use crate::platform_impl::wayland::types::xdg_dialog::XdgDialogManager;
 use crate::platform_impl::wayland::types::xdg_foreign::XdgForeign;
 use crate::platform_impl::wayland::types::xdg_popup::{
-    plan_destroy_tree, release_dismissed, subtree_leaf_first, DismissedPopup, PopupEvent, PopupId,
-    PopupState,
+    plan_destroy_tree, release_dismissed, subtree_leaf_first, surface_offset, DismissedPopup,
+    PopupEvent, PopupId, PopupState,
 };
 use crate::platform_impl::wayland::types::xdg_toplevel_icon::ToplevelIconManager;
 use crate::platform_impl::wayland::window::{Configure, WindowRequests, WindowState};
@@ -690,10 +690,21 @@ impl PopupHandler for WinitState {
                 event_width,
                 event_height,
             );
+            let padding = self.popups.get(&id).and_then(|state| state.padding);
+            let parent_padding = self
+                .popups
+                .get(&id)
+                .and_then(|state| state.parent_popup)
+                .and_then(|parent| self.popups.get(&parent))
+                .and_then(|parent| parent.padding);
+            let (x, y) = surface_offset(config.position, padding, parent_padding);
+
             self.popup_events.push(PopupEvent::Configure {
                 id,
                 width: event_width,
                 height: event_height,
+                x,
+                y,
             });
             self.dispatched_events = true;
         }
