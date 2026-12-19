@@ -43,6 +43,7 @@ use ndk::looper::{ForeignLooper, ThreadLooper};
 use ndk::native_window::NativeWindow;
 
 use super::{refresh_rate, SharedFlagSetter};
+use crate::platform::android::{FrameTimeline as AndroidFrameTimeline, FrameTimelines};
 use crate::platform_impl::android_fast::{Follow, Touched};
 use crate::platform_impl::android_pacer::{
     drawn_vsync, near_period, Asked, DrawNow, Gaps, Pacer, Slots, Vsync,
@@ -112,6 +113,7 @@ struct Timelines {
     preferred: FrameDataCount,
     presented: FrameTimeline,
     deadline: FrameTimeline,
+    vsync_id: FrameTimeline,
 }
 
 impl Timelines {
@@ -138,6 +140,9 @@ impl Timelines {
                 )?),
                 deadline: std::mem::transmute::<*mut c_void, FrameTimeline>(symbol(
                     c"AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos",
+                )?),
+                vsync_id: std::mem::transmute::<*mut c_void, FrameTimeline>(symbol(
+                    c"AChoreographerFrameCallbackData_getFrameTimelineVsyncId",
                 )?),
             })
         }
@@ -198,6 +203,12 @@ struct Shared {
     lags: Mutex<Vec<u32>>,
     touched: Mutex<Touched>,
     surface: Mutex<Surface>,
+    /// The frame timelines of the last vsync callback.
+    timelines: Mutex<Option<FrameTimelines>>,
+    /// Those of the last vsync that let a redraw through.
+    let_through: Mutex<Option<FrameTimelines>>,
+    /// Those of the vsync behind the redraw being drawn, or last drawn.
+    drawing: Mutex<Option<FrameTimelines>>,
     app: AndroidApp,
 }
 
@@ -271,6 +282,9 @@ impl VsyncHandle {
             lags: Mutex::new(Vec::new()),
             touched: Mutex::new(Touched::new()),
             surface: Mutex::new(Surface::default()),
+            timelines: Mutex::new(None),
+            let_through: Mutex::new(None),
+            drawing: Mutex::new(None),
             app: app.clone(),
         });
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -319,6 +333,11 @@ impl VsyncHandle {
     pub(crate) fn redraw_began(&self) {
         self.shared.pacer.redraw_began(monotonic_nanos());
         let vsync = self.shared.last_vsync.load(Ordering::Acquire);
+        // A vsync that comes while this redraw is drawn lets the next one through, not this.
+        *self.shared.drawing.lock().unwrap() = match vsync {
+            0 => None,
+            _ => *self.shared.let_through.lock().unwrap(),
+        };
         if vsync == 0 || !self.shared.pacer.running() {
             return;
         }
@@ -349,6 +368,17 @@ impl VsyncHandle {
                 Instant::now().checked_sub(Duration::from_nanos(ago))
             },
         }
+    }
+
+    /// The frame timelines of the vsync behind the redraw being drawn, or last drawn; `None`
+    /// for a redraw drawn at once.
+    pub(crate) fn frame_timelines(&self) -> Option<FrameTimelines> {
+        *self.shared.drawing.lock().unwrap()
+    }
+
+    /// The next vsync draws nothing (see [`Pacer::skip_next`]).
+    pub(crate) fn skip_next_vsync(&self) {
+        self.shared.pacer.skip_next(monotonic_nanos());
     }
 
     /// The vsync of the redraw last let through, in `CLOCK_MONOTONIC` nanoseconds, or for a
@@ -677,6 +707,7 @@ impl Context {
         match self.shared.pacer.on_vsync(slots, at) {
             Vsync::Draw => {
                 self.run.set(Some((first, vsyncs + 1, redraws + 1)));
+                *self.shared.let_through.lock().unwrap() = *self.shared.timelines.lock().unwrap();
                 self.last.set(at);
                 self.shared.last_vsync.store(at, Ordering::Release);
                 self.shared.redraw.set();
@@ -840,7 +871,29 @@ unsafe extern "C" fn on_vsync(frame: *const c_void, data: *mut c_void) {
     // Posted only with the frame timeline functions.
     let Some(timelines) = context.functions.timelines else { return };
     let (at, slots) = unsafe { ((timelines.frame_time)(frame), context.slots(&timelines, frame)) };
+    let offered = unsafe { offered(&timelines, frame, at) };
+    *context.shared.timelines.lock().unwrap() = Some(offered);
     context.vsync(at, slots);
+}
+
+/// The refreshes a vsync callback offers.
+///
+/// # Safety
+///
+/// `data` is the `AChoreographerFrameCallbackData` of a callback that runs.
+unsafe fn offered(timelines: &Timelines, data: *const c_void, frame_time: i64) -> FrameTimelines {
+    let (count, preferred) = unsafe { ((timelines.count)(data), (timelines.preferred)(data)) };
+    FrameTimelines::new(
+        frame_time,
+        preferred,
+        (0..count.min(FrameTimelines::CAPACITY)).map(|index| unsafe {
+            AndroidFrameTimeline {
+                vsync_id: (timelines.vsync_id)(data, index),
+                expected_presentation_time: (timelines.presented)(data, index),
+                deadline: (timelines.deadline)(data, index),
+            }
+        }),
+    )
 }
 
 unsafe extern "C" fn on_refresh_rate(period_nanos: i64, data: *mut c_void) {

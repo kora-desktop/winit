@@ -1136,6 +1136,16 @@ impl Window {
         self.redraw_requester.vsync.as_ref().and_then(VsyncHandle::frame_time)
     }
 
+    pub fn frame_timelines(&self) -> Option<crate::platform::android::FrameTimelines> {
+        self.redraw_requester.vsync.as_ref().and_then(VsyncHandle::frame_timelines)
+    }
+
+    pub fn skip_next_vsync(&self) {
+        if let Some(vsync) = &self.redraw_requester.vsync {
+            vsync.skip_next_vsync();
+        }
+    }
+
     pub fn inner_position(&self) -> Result<PhysicalPosition<i32>, error::NotSupportedError> {
         Err(error::NotSupportedError::new())
     }
