@@ -4,10 +4,12 @@
 //! It handles both the **source** side (initiating drags) and the **destination** side
 //! (receiving drag-enter / motion / leave / drop events).
 
+use std::collections::VecDeque;
 use std::io;
 use std::os::unix::io::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::event::{poll, PollFd, PollFlags};
 use rustix::pipe::{pipe_with, PipeFlags};
@@ -34,12 +36,14 @@ pub struct DndDeviceData {
     pub seat: WlSeat,
 }
 
-/// User-data attached to each `WlDataOffer`.
-#[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
+/// User-data attached to each `WlDataOffer`: what its source said of it.
+#[derive(Debug, Default)]
 pub struct DndOfferData {
     /// MIME types offered by the drag source.
-    pub mime_types: Vec<String>,
+    mime_types: Mutex<Vec<String>>,
+    /// The action agreed on is to ask the person, so the window may still choose it after the
+    /// drop.
+    asks: AtomicBool,
 }
 
 /// User-data attached to each `WlDataSource`.
@@ -56,122 +60,210 @@ pub struct DndSourceData {
     pub data: Vec<Vec<u8>>,
 }
 
-/// How long the source of a drop may write nothing before its data is given up: some make it only
-/// once it is asked for.
-const SILENCE: Duration = Duration::from_secs(30);
-
-/// A drag's offer, and the window it is over or was dropped on.
-#[derive(Debug)]
-struct DndOffer {
-    offer: WlDataOffer,
-    window: WindowId,
-    /// The window asked for its data, so it is there to finish the drop.
-    asked: bool,
+/// What the source of a drag may take to give its data, which some make only once it is asked
+/// for.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// How long it may write nothing.
+    silence: Duration,
+    /// How long it may take in all.
+    time: Duration,
+    /// How many bytes it may give.
+    bytes: usize,
 }
 
-/// The offers of the drags over our windows and dropped on them.
+const LIMITS: Limits =
+    Limits { silence: Duration::from_secs(30), time: Duration::from_secs(120), bytes: 256 << 20 };
+
+/// What a window is told of a drag.
+type Told = (WindowId, DndWindowEvent);
+
+/// A drop on a window, until it is finished.
+#[derive(Debug)]
+struct Dropped {
+    offer: WlDataOffer,
+    window: WindowId,
+    /// The window asked for its data since the drop, so it is there to finish it.
+    asked: bool,
+    /// The window is done with it. The source hears so once nothing is read of it any more: one
+    /// part of a window can be done with a drop before another asked for its data.
+    finished: bool,
+    /// Its data did not come, and its source heard that the drop ended. It is kept until the
+    /// window dealt with that, whose finish is this drop's and not the next one's.
+    failed: bool,
+    /// The window was given all it asked for, and had its turn to finish the drop.
+    settled: bool,
+}
+
+/// Data a window asked for.
+#[derive(Debug)]
+struct Read {
+    /// Dropped with the read, which tells its thread to stop.
+    id: Arc<()>,
+    /// None where there was no offer to ask.
+    offer: Option<WlDataOffer>,
+    window: WindowId,
+    mime_type: String,
+    /// The data once it came, or none once it is known not to.
+    ended: Option<Option<Vec<u8>>>,
+}
+
+/// The drags over our windows and dropped on them, as far as the windows were told of them: what
+/// a window asks for is about the last thing it heard, however far the compositor is ahead.
 ///
 /// This is wrapped in `Arc<Mutex<...>>` and shared between WinitState and WindowState
 /// so that window methods can answer them.
 #[derive(Debug, Default)]
 pub struct SharedDndOfferState {
     /// The drag over one of our windows.
-    hovering: Option<DndOffer>,
-    /// The last drop on one of our windows, until it is finished or another takes its place.
-    dropped: Option<DndOffer>,
-    /// The window heard of that drop, so it had its chance to ask for the data.
-    told: bool,
-    /// Data read for a window that asked for it, which the event loop hands over as
-    /// `DataReceived`.
-    pub pending_data: Vec<(WindowId, String, Vec<u8>)>,
+    hovering: Option<(WlDataOffer, WindowId)>,
+    /// The drops on our windows that are not finished, the oldest first.
+    drops: Vec<Dropped>,
+    /// What the windows asked for and were not given yet.
+    reads: Vec<Read>,
     /// The newest drag one of our windows started. What becomes of an older one, which a slow
     /// window can still finish, says nothing about it.
     pub source: Option<WlDataSource>,
 }
 
 impl SharedDndOfferState {
-    /// A drag comes over `window`.
-    fn enter(&mut self, offer: Option<WlDataOffer>, window: WindowId) {
-        self.leave();
-        // A drop the window heard of and asked nothing of is not wanted: its source hears so.
-        if self.told && self.dropped.as_ref().is_some_and(|dropped| !dropped.asked) {
-            self.forget_drop();
-        }
-        self.hovering = offer.map(|offer| DndOffer { offer, window, asked: false });
+    /// A drag comes over `window`. Returns what is to be told first: the drops on that window
+    /// are over, with what came of their data.
+    fn enter(&mut self, offer: Option<WlDataOffer>, window: WindowId) -> Vec<Told> {
+        let mut told = self.leave();
+        told.extend(self.end_reads(|read| read.window == window));
+        // A drop its window asked nothing of is not wanted.
+        self.let_go(|drop| !drop.asked);
+        self.hovering = offer.map(|offer| (offer, window));
+        told
     }
 
-    /// The drag goes, unless it was dropped.
-    fn leave(&mut self) {
-        if let Some(gone) = self.hovering.take() {
-            gone.offer.destroy();
-        }
+    /// The drag goes, unless it was dropped. Returns what is to be told first.
+    fn leave(&mut self) -> Vec<Told> {
+        let Some((gone, _)) = self.hovering.take() else { return Vec::new() };
+        let told = self.end_reads(|read| read.offer.as_ref() == Some(&gone));
+        gone.destroy();
+        told
     }
 
     /// The drag is dropped on the window it is over.
     fn drop_here(&mut self) {
-        self.forget_drop();
-        self.dropped = self.hovering.take();
-        self.told = false;
-    }
-
-    fn forget_drop(&mut self) {
-        if let Some(unfinished) = self.dropped.take() {
-            unfinished.offer.destroy();
+        if let Some((offer, window)) = self.hovering.take() {
+            // Its window would take the end of the one before for this one's.
+            self.let_go(|drop| drop.window == window);
+            self.drops.push(Dropped {
+                offer,
+                window,
+                asked: false,
+                finished: false,
+                failed: false,
+                settled: false,
+            });
         }
     }
 
-    /// The windows heard of everything so far.
-    pub fn told(&mut self) {
-        self.told = true;
+    /// Ends the drops `of` picks that their window left as they are.
+    fn let_go(&mut self, of: impl Fn(&Dropped) -> bool) {
+        self.drops.retain(|drop| {
+            let gone = drop.settled && of(drop);
+            if gone {
+                drop.offer.destroy();
+            }
+            !gone
+        });
     }
 
-    /// The offer `window` answers with a MIME type or actions: the drag over it, else the drop,
-    /// whose action it may still choose.
-    pub fn answered(&self, window: WindowId) -> Option<&WlDataOffer> {
-        [&self.hovering, &self.dropped]
-            .into_iter()
-            .flatten()
-            .find(|offer| offer.window == window)
-            .map(|offer| &offer.offer)
+    /// Ends the reads `of` picks: each is answered with its data if it came, else with nothing.
+    fn end_reads(&mut self, of: impl Fn(&Read) -> bool) -> Vec<Told> {
+        let (ended, reads) = std::mem::take(&mut self.reads).into_iter().partition(of);
+        self.reads = reads;
+        let ended: Vec<Read> = ended;
+        ended.into_iter().map(|read| self.answer(read)).collect()
     }
 
-    /// The offer `window` asks the data of: the drop on it, or the drag over it.
-    ///
-    /// None when it can be either, as for a window that fell a whole drag behind: the data of
-    /// the wrong one would be taken for a file that was never dropped.
-    fn asked(&mut self, window: WindowId) -> Option<WlDataOffer> {
-        let here = |offer: &&mut DndOffer| offer.window == window;
-        let offer = match (self.hovering.as_mut().filter(here), self.dropped.as_mut().filter(here))
-        {
-            (Some(_), Some(dropped)) if !dropped.asked => return None,
-            (Some(hovering), _) => hovering,
-            (None, dropped) => dropped?,
+    fn answer(&mut self, read: Read) -> Told {
+        let data = read.ended.flatten();
+        let dropped = self.drops.iter_mut().find(|drop| Some(&drop.offer) == read.offer.as_ref());
+        if let Some(dropped) = dropped {
+            dropped.asked = true;
+            if data.is_none() && !dropped.failed {
+                dropped.failed = true;
+                dropped.offer.destroy();
+            }
+        }
+        let data = data.unwrap_or_default();
+        (read.window, DndWindowEvent::DataReceived { mime_type: read.mime_type, data })
+    }
+
+    /// The answers to what the windows asked for, as far as they are there.
+    pub fn answers(&mut self) -> Vec<Told> {
+        self.end_reads(|read| read.ended.is_some())
+    }
+
+    /// The windows did what they do about all they were told: ends the drops they are done with.
+    pub fn settle(&mut self) {
+        let reads = &self.reads;
+        self.drops.retain_mut(|drop| {
+            drop.settled = !reads.iter().any(|read| read.offer.as_ref() == Some(&drop.offer));
+            let done = drop.settled && drop.finished;
+            if done && !drop.failed {
+                drop.offer.finish();
+                drop.offer.destroy();
+            }
+            !done && !drop.failed
+        });
+    }
+
+    /// `window` is gone, and what was dropped on it with it.
+    pub fn window_closed(&mut self, window: WindowId) {
+        self.reads.retain(|read| read.window != window);
+        if self.hovering.as_ref().is_some_and(|(_, over)| *over == window) {
+            self.leave();
+        }
+        self.drops.retain(|drop| {
+            if drop.window == window && !drop.failed {
+                drop.offer.destroy();
+            }
+            drop.window != window
+        });
+    }
+
+    /// The offer of the drag over `window`, which it may accept or refuse.
+    pub fn hovering(&self, window: WindowId) -> Option<&WlDataOffer> {
+        self.hovering.as_ref().filter(|(_, over)| *over == window).map(|(offer, _)| offer)
+    }
+
+    /// The offer whose action `window` chooses: the drag's over it, else the last drop's if that
+    /// is to be asked. Any other drop keeps the action it was made with.
+    pub fn choosing(&self, window: WindowId) -> Option<&WlDataOffer> {
+        let asks = |drop: &&Dropped| {
+            let data = drop.offer.data::<DndOfferData>();
+            drop.window == window
+                && !drop.failed
+                && data.is_some_and(|data| data.asks.load(Ordering::Relaxed))
         };
-        offer.asked = true;
-        Some(offer.offer.clone())
+        self.hovering(window).or_else(|| self.drops.iter().rev().find(asks).map(|drop| &drop.offer))
     }
 
-    /// `window` is done with the drop on it.
+    /// The offer whose data `window` asks for: the drag's over it, else the last drop's.
+    fn ask(&mut self, window: WindowId) -> Option<WlDataOffer> {
+        if let Some(offer) = self.hovering(window) {
+            return Some(offer.clone());
+        }
+        let dropped = self.drops.iter_mut().rev().find(|drop| drop.window == window)?;
+        dropped.asked = true;
+        (!dropped.failed).then(|| dropped.offer.clone())
+    }
+
+    /// `window` is done with the drop on it: with the first, where it is behind.
     pub fn finish(&mut self, window: WindowId) -> bool {
-        if self.dropped.as_ref().map_or(true, |dropped| dropped.window != window) {
-            return false;
-        }
-        if let Some(done) = self.dropped.take() {
-            done.offer.finish();
-            done.offer.destroy();
-        }
-        true
-    }
-
-    /// The window over which `offer` is, or was dropped on.
-    fn window_of(&self, offer: &WlDataOffer) -> Option<WindowId> {
-        let offers = [&self.hovering, &self.dropped].into_iter().flatten();
-        offers.into_iter().find(|known| known.offer == *offer).map(|known| known.window)
+        let dropped = self.drops.iter_mut().find(|drop| drop.window == window);
+        dropped.map(|dropped| dropped.finished = true).is_some()
     }
 }
 
-/// Asks for the data `window` wants of its drag, as `mime_type`, and leaves it in `pending_data`
-/// once it is there, then calls `wake`. Data that comes once the drag is gone is dropped.
+/// Asks for the data of `window`'s drag, as `mime_type`. It is always answered, once: with the
+/// data, or with none when it does not come. `wake` is called when the answer is there.
 ///
 /// It is read on a thread of its own: its source may be slow, or this very process, which writes
 /// it on the event loop's thread.
@@ -180,77 +272,101 @@ pub fn request_data(
     connection: &Connection,
     window: WindowId,
     mime_type: &str,
-    wake: impl FnOnce() + Send + 'static,
+    wake: impl Fn() + Clone + Send + 'static,
 ) {
-    let Some(offer) = shared.lock().unwrap().asked(window) else {
-        tracing::warn!("DnD: request_data called with no offer it can mean");
-        return;
+    let (id, mime_type) = (Arc::new(()), mime_type.to_owned());
+    let reading = Arc::downgrade(&id);
+    let offer = {
+        let mut state = shared.lock().unwrap();
+        let (offer, ended) = (state.ask(window), None);
+        let (mime_type, offer_read) = (mime_type.clone(), offer.clone());
+        state.reads.push(Read { id, offer: offer_read, window, mime_type, ended });
+        offer
+    };
+    let ends = {
+        let (shared, reading) = (shared.clone(), reading.clone());
+        move |data: io::Result<Vec<u8>>| {
+            if let Err(e) = &data {
+                tracing::warn!(?e, "DnD: no data came");
+            }
+            let mut state = shared.lock().unwrap();
+            // Answered already, where its drag went meanwhile.
+            let Some(id) = reading.upgrade() else { return };
+            if let Some(read) = state.reads.iter_mut().find(|read| Arc::ptr_eq(&read.id, &id)) {
+                read.ended = Some(data.ok());
+            }
+            drop(state);
+            wake();
+        }
+    };
+
+    let Some(offer) = offer else {
+        return ends(Err(io::Error::new(io::ErrorKind::NotFound, "there is no drag to ask")));
     };
     // Closed in the programs we start: one would keep the pipe open.
     let (read, write) = match pipe_with(PipeFlags::CLOEXEC) {
-        Ok(ends) => ends,
-        Err(e) => {
-            tracing::error!(?e, "DnD: failed to create pipe for receive");
-            return;
-        },
+        Ok(pipe) => pipe,
+        Err(e) => return ends(Err(e.into())),
     };
     tracing::trace!(?mime_type, "DnD: requesting data via receive");
-    offer.receive(mime_type.to_owned(), write.as_fd());
+    offer.receive(mime_type, write.as_fd());
     // With ours closed, the pipe ends when the source closes its own.
     drop(write);
     let _ = connection.flush();
 
-    let (shared, mime_type) = (shared.clone(), mime_type.to_owned());
-    let connection = connection.clone();
-    let reading = std::thread::Builder::new().name("winit-dnd".into()).spawn(move || {
-        let data = read_to_end(&read, SILENCE);
-        let mut shared = shared.lock().unwrap();
-        match data {
-            // The window would take it for the drop that came in its place.
-            Ok(_) if shared.window_of(&offer).is_none() => {
-                tracing::debug!("DnD: the drag the data is of is gone");
-            },
-            Ok(data) => {
-                tracing::trace!(mime_type, bytes = data.len(), "DnD: received data");
-                shared.pending_data.push((window, mime_type, data));
-                drop(shared);
-                wake();
-            },
-            Err(e) => {
-                tracing::error!(?e, "DnD: failed to read the data");
-                // Nobody will finish that drop.
-                if shared.dropped.as_ref().is_some_and(|dropped| dropped.offer == offer) {
-                    shared.forget_drop();
-                    let _ = connection.flush();
-                }
-            },
-        }
-    });
-    if let Err(e) = reading {
-        tracing::error!(?e, "DnD: failed to start reading the data");
+    let failed = ends.clone();
+    let thread = std::thread::Builder::new().name("winit-dnd".into());
+    let started =
+        thread.spawn(move || ends(read_to_end(&read, LIMITS, || reading.strong_count() > 0)));
+    if let Err(e) = started {
+        failed(Err(e));
     }
 }
 
-/// All that is written to the pipe `from` is the end of, given up once nothing came for
-/// `silence`.
-fn read_to_end(from: &OwnedFd, silence: Duration) -> io::Result<Vec<u8>> {
+/// All that is written to the pipe `from` is the end of, given up past `limits` and once it is
+/// not `wanted` any more.
+fn read_to_end(from: &OwnedFd, limits: Limits, wanted: impl Fn() -> bool) -> io::Result<Vec<u8>> {
+    /// How often to look whether it is still wanted.
+    const LOOK: Duration = Duration::from_millis(200);
+    let error = |kind, why| Err(io::Error::new(kind, why));
     let mut data = Vec::new();
     let mut chunk = vec![0; 64 << 10];
-    let silence = silence.as_millis().try_into().unwrap_or(i32::MAX);
+    let began = Instant::now();
+    let mut heard = began;
     loop {
-        match poll(&mut [PollFd::new(from, PollFlags::IN)], silence) {
-            Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+        if !wanted() {
+            return error(io::ErrorKind::Interrupted, "nobody waits for the data any more");
+        }
+        let left = limits.silence.saturating_sub(heard.elapsed());
+        let left = left.min(limits.time.saturating_sub(began.elapsed()));
+        if left.is_zero() {
+            return error(io::ErrorKind::TimedOut, "the source takes too long");
+        }
+        let wait = left.min(LOOK).as_millis().max(1).try_into().unwrap_or(i32::MAX);
+        match poll(&mut [PollFd::new(from, PollFlags::IN)], wait) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
             Ok(_) => {},
-            Err(rustix::io::Errno::INTR) => continue,
             Err(e) => return Err(e.into()),
         }
         match rustix::io::read(from, &mut chunk) {
             Ok(0) => return Ok(data),
+            Ok(read) if data.len() + read > limits.bytes => {
+                return error(io::ErrorKind::InvalidData, "the source gives too much");
+            },
             Ok(read) => data.extend_from_slice(&chunk[..read]),
             Err(rustix::io::Errno::INTR) => {},
             Err(e) => return Err(e.into()),
         }
+        heard = Instant::now();
     }
+}
+
+/// What a window is told of next, and what that changes once it is.
+#[derive(Debug)]
+enum Step {
+    Enter(Option<WlDataOffer>),
+    Leave,
+    Drop,
 }
 
 /// Shared mutable state for the current DnD session.
@@ -258,15 +374,35 @@ fn read_to_end(from: &OwnedFd, silence: Duration) -> io::Result<Vec<u8>> {
 /// This is stored in `WinitState` and modified by the Dispatch impls.
 #[derive(Debug, Default)]
 pub struct DndSessionState {
-    /// The offers of the drags on our windows.
+    /// The drags as the windows know them.
     /// This is wrapped in Arc<Mutex<>> so WindowState can also access them.
     pub shared_offer: Arc<Mutex<SharedDndOfferState>>,
-    /// The new offers and their MIME types, until an event says what each is for.
-    /// The clipboard is offered on the same device, whenever the keyboard focus comes to a
-    /// window: on a drop too, while the drag's own offer is still needed.
-    announced: Vec<(WlDataOffer, Vec<String>)>,
-    /// The window currently under the drag cursor.
-    focused_window: Option<WindowId>,
+    /// The drag over a window as the compositor last said.
+    over: Option<(Option<WlDataOffer>, WindowId)>,
+    /// One for each `Enter`, `Leave` and `Drop` that waits to be told.
+    steps: VecDeque<Step>,
+}
+
+impl DndSessionState {
+    /// `window` is about to be told `event`. Returns what it is to be told before.
+    pub fn telling(&mut self, event: &DndWindowEvent, window: WindowId) -> Vec<Told> {
+        if !matches!(
+            event,
+            DndWindowEvent::Enter { .. } | DndWindowEvent::Leave | DndWindowEvent::Drop
+        ) {
+            return Vec::new();
+        }
+        let mut shared = self.shared_offer.lock().unwrap();
+        match self.steps.pop_front() {
+            Some(Step::Enter(offer)) => shared.enter(offer, window),
+            Some(Step::Leave) => shared.leave(),
+            Some(Step::Drop) => {
+                shared.drop_here();
+                Vec::new()
+            },
+            None => Vec::new(),
+        }
+    }
 }
 
 /// Manager for the `wl_data_device_manager` global.
@@ -379,50 +515,41 @@ impl DndSessionState {
     /// What a data device's event changes, and what the window under the drag is told of it.
     fn on_device_event(&mut self, event: DeviceEvent) -> Option<(WindowId, DndWindowEvent)> {
         match event {
-            DeviceEvent::DataOffer { id } => {
-                tracing::debug!("DnD: new data offer");
-                self.announced.push((id, Vec::new()));
-                None
-            },
             DeviceEvent::Enter { surface, x, y, id, .. } => {
                 let window_id = crate::platform_impl::wayland::make_wid(&surface);
-                self.focused_window = Some(window_id);
-                let mime_types = id.as_ref().and_then(|id| self.named(id)).unwrap_or_default();
-                self.shared_offer.lock().unwrap().enter(id, window_id);
+                let mime_types = id
+                    .as_ref()
+                    .and_then(|offer| offer.data::<DndOfferData>())
+                    .map(|data| data.mime_types.lock().unwrap().clone())
+                    .unwrap_or_default();
+                self.steps.push_back(Step::Enter(id.clone()));
+                self.over = Some((id, window_id));
                 tracing::info!(?window_id, x, y, ?mime_types, "DnD: enter");
                 Some((window_id, DndWindowEvent::Enter { x, y, mime_types }))
             },
             DeviceEvent::Motion { x, y, .. } => {
-                self.focused_window.map(|wid| (wid, DndWindowEvent::Motion { x, y }))
+                self.over.as_ref().map(|(_, wid)| (*wid, DndWindowEvent::Motion { x, y }))
             },
             DeviceEvent::Leave => {
-                // A drop is no longer over the window: its offer stays until it is finished.
-                self.shared_offer.lock().unwrap().leave();
-                let wid = self.focused_window.take()?;
+                let (_, wid) = self.over.take()?;
                 tracing::debug!(?wid, "DnD: leave");
+                self.steps.push_back(Step::Leave);
                 Some((wid, DndWindowEvent::Leave))
             },
             DeviceEvent::Drop => {
-                self.shared_offer.lock().unwrap().drop_here();
-                let wid = self.focused_window?;
+                let (_, wid) = *self.over.as_ref()?;
                 tracing::debug!(?wid, "DnD: drop");
+                self.steps.push_back(Step::Drop);
                 Some((wid, DndWindowEvent::Drop))
             },
             DeviceEvent::Selection { id: Some(offer) } => {
-                // The clipboard's offer is not a drag's, and nothing here reads it.
-                if self.named(&offer).is_some() {
-                    offer.destroy();
-                }
+                // The clipboard is offered on the same device, whenever the keyboard focus comes
+                // to a window, on a drop too. It is not a drag, and nothing here reads it.
+                offer.destroy();
                 None
             },
             _ => None,
         }
-    }
-
-    /// The MIME types of `offer`, now that an event says what it is for.
-    fn named(&mut self, offer: &WlDataOffer) -> Option<Vec<String>> {
-        let at = self.announced.iter().position(|(new, _)| new == offer)?;
-        Some(self.announced.remove(at).1)
     }
 
     /// What the window that dragged `source` away is told of `event`, if it is still its drag.
@@ -451,11 +578,13 @@ impl DndSessionState {
         ours.then_some(told)
     }
 
-    /// `offer` holds `mime_type` too.
-    fn on_offered(&mut self, offer: &WlDataOffer, mime_type: String) {
-        if let Some((_, types)) = self.announced.iter_mut().find(|(new, _)| new == offer) {
-            types.push(mime_type);
+    /// The action agreed on for `offer` is `action` now. Returns the window it is over: a drop
+    /// keeps the action it was made with, so its window hears of no other.
+    fn on_action(&self, offer: &WlDataOffer, action: u32) -> Option<WindowId> {
+        if let Some(data) = offer.data::<DndOfferData>() {
+            data.asks.store(action == crate::event::dnd_action::ASK, Ordering::Relaxed);
         }
+        self.over.as_ref().filter(|(over, _)| over.as_ref() == Some(offer)).map(|(_, wid)| *wid)
     }
 }
 
@@ -476,7 +605,7 @@ impl Dispatch<WlDataDevice, DndDeviceData, WinitState> for WaylandDndManager {
     fn event_created_child(opcode: u16, qhandle: &QueueHandle<WinitState>) -> Arc<dyn ObjectData> {
         match opcode {
             // Opcode 0 = data_offer: creates a new wl_data_offer child object.
-            0 => qhandle.make_data::<WlDataOffer, _>(()),
+            0 => qhandle.make_data::<WlDataOffer, _>(DndOfferData::default()),
             _ => unreachable!("unknown wl_data_device child event opcode: {opcode}"),
         }
     }
@@ -486,12 +615,12 @@ impl Dispatch<WlDataDevice, DndDeviceData, WinitState> for WaylandDndManager {
 // Dispatch: WlDataOffer
 // ---------------------------------------------------------------------------
 
-impl Dispatch<WlDataOffer, (), WinitState> for WaylandDndManager {
+impl Dispatch<WlDataOffer, DndOfferData, WinitState> for WaylandDndManager {
     fn event(
         state: &mut WinitState,
         proxy: &WlDataOffer,
         event: <WlDataOffer as Proxy>::Event,
-        _data: &(),
+        data: &DndOfferData,
         _conn: &Connection,
         _qhandle: &QueueHandle<WinitState>,
     ) {
@@ -500,17 +629,16 @@ impl Dispatch<WlDataOffer, (), WinitState> for WaylandDndManager {
         match event {
             OfferEvent::Offer { mime_type } => {
                 tracing::trace!(mime_type, "DnD offer: mime type");
-                state.dnd_session.on_offered(proxy, mime_type);
+                data.mime_types.lock().unwrap().push(mime_type);
             },
             OfferEvent::SourceActions { source_actions } => {
                 tracing::trace!(?source_actions, "DnD offer: source actions");
             },
             OfferEvent::Action { dnd_action } => {
-                let action_bits = dnd_action.into();
-                let window = state.dnd_session.shared_offer.lock().unwrap().window_of(proxy);
-                if let Some(wid) = window {
+                let action = dnd_action.into();
+                if let Some(wid) = state.dnd_session.on_action(proxy, action) {
                     state.events_sink.push_window_event(
-                        WindowEvent::Dnd(DndWindowEvent::SelectedAction(action_bits)),
+                        WindowEvent::Dnd(DndWindowEvent::SelectedAction(action)),
                         wid,
                     );
                 }
@@ -576,7 +704,7 @@ impl Dispatch<WlDataSource, DndSourceData, WinitState> for WaylandDndManager {
 
 delegate_dispatch!(WinitState: [WlDataDeviceManager: GlobalData] => WaylandDndManager);
 delegate_dispatch!(WinitState: [WlDataDevice: DndDeviceData] => WaylandDndManager);
-delegate_dispatch!(WinitState: [WlDataOffer: ()] => WaylandDndManager);
+delegate_dispatch!(WinitState: [WlDataOffer: DndOfferData] => WaylandDndManager);
 delegate_dispatch!(WinitState: [WlDataSource: DndSourceData] => WaylandDndManager);
 
 #[cfg(test)]
@@ -588,20 +716,43 @@ mod tests {
     use super::*;
     use crate::platform_impl::wayland::make_wid;
 
+    use crate::event::Event;
+    use crate::platform_impl::wayland::event_loop::sink::EventSink;
+
     struct Proxies;
     wayland_client::delegate_noop!(Proxies: ignore WlRegistry);
     wayland_client::delegate_noop!(Proxies: ignore WlSurface);
-    wayland_client::delegate_noop!(Proxies: ignore WlDataOffer);
     wayland_client::delegate_noop!(Proxies: ignore WlDataSource);
 
+    impl Dispatch<WlDataOffer, DndOfferData> for Proxies {
+        fn event(
+            _: &mut Self,
+            _: &WlDataOffer,
+            _: <WlDataOffer as Proxy>::Event,
+            _: &DndOfferData,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    const FILES: &str = "text/uri-list";
+    const FINISHED: [u16; 2] = [3, 2];
+    const CANCELLED: [u16; 1] = [2];
+
+    /// A window and what a compositor sends it, with the event loop's part of a turn.
     struct Drag {
         session: DndSessionState,
+        sink: EventSink,
         window: WlSurface,
+        other_window: WlSurface,
         file: WlDataOffer,
         other_file: WlDataOffer,
         copied: WlDataOffer,
         source: WlDataSource,
         newer_source: WlDataSource,
+        /// The requests the compositor got, by the object they are of.
+        requests: Vec<(u32, u16)>,
         server: UnixStream,
         connection: Connection,
     }
@@ -619,127 +770,185 @@ mod tests {
                 Err(err) => panic!("{err}"),
             };
             let queue = connection.new_event_queue::<Proxies>();
-            let registry = connection.display().get_registry(&queue.handle(), ());
+            let handle = queue.handle();
+            let registry = connection.display().get_registry(&handle, ());
+            let offer = |name| registry.bind(name, 3, &handle, DndOfferData::default());
             Some(Self {
                 session: DndSessionState::default(),
-                window: registry.bind(1, 1, &queue.handle(), ()),
-                file: registry.bind(2, 3, &queue.handle(), ()),
-                other_file: registry.bind(3, 3, &queue.handle(), ()),
-                copied: registry.bind(4, 3, &queue.handle(), ()),
-                source: registry.bind(5, 3, &queue.handle(), ()),
-                newer_source: registry.bind(6, 3, &queue.handle(), ()),
+                sink: EventSink::new(),
+                window: registry.bind(1, 1, &handle, ()),
+                other_window: registry.bind(2, 1, &handle, ()),
+                file: offer(3),
+                other_file: offer(4),
+                copied: offer(5),
+                source: registry.bind(6, 3, &handle, ()),
+                newer_source: registry.bind(7, 3, &handle, ()),
+                requests: Vec::new(),
                 server,
                 connection,
             })
         }
 
-        fn event(&mut self, event: DeviceEvent) -> Option<(WindowId, DndWindowEvent)> {
-            self.session.on_device_event(event)
+        fn id(&self) -> WindowId {
+            make_wid(&self.window)
         }
 
-        fn offered(&mut self, offer: &WlDataOffer, mime_type: &str) {
-            assert!(self.event(DeviceEvent::DataOffer { id: offer.clone() }).is_none());
-            self.session.on_offered(offer, mime_type.into());
-        }
-
-        /// `offer` comes over the window, with these MIME types.
-        fn comes(&mut self, offer: &WlDataOffer) -> Vec<String> {
-            let (id, surface) = (Some(offer.clone()), self.window.clone());
-            let entered = DeviceEvent::Enter { serial: 1, surface, x: 4., y: 5., id };
-            match self.event(entered) {
-                Some((window, DndWindowEvent::Enter { mime_types, .. })) => {
-                    assert_eq!(window, make_wid(&self.window));
-                    mime_types
-                },
-                told => panic!("{told:?}"),
+        fn sent(&mut self, event: DeviceEvent) {
+            if let Some((window, told)) = self.session.on_device_event(event) {
+                self.sink.push_window_event(WindowEvent::Dnd(told), window);
             }
         }
 
-        /// A file is dragged onto the window.
+        /// A file is dragged onto a window.
+        fn enters_on(&mut self, surface: &WlSurface, offer: &WlDataOffer) {
+            self.sent(DeviceEvent::DataOffer { id: offer.clone() });
+            let data = offer.data::<DndOfferData>().unwrap();
+            data.mime_types.lock().unwrap().push(FILES.into());
+            let (id, surface) = (Some(offer.clone()), surface.clone());
+            self.sent(DeviceEvent::Enter { serial: 1, surface, x: 4., y: 5., id });
+        }
+
         fn enters(&mut self, offer: &WlDataOffer) {
-            self.offered(offer, "text/uri-list");
-            assert_eq!(self.comes(offer), ["text/uri-list"]);
+            self.enters_on(&self.window.clone(), offer);
         }
 
+        /// The compositor sends both at once.
         fn drops(&mut self) {
-            let window = make_wid(&self.window);
-            assert_eq!(self.event(DeviceEvent::Drop), Some((window, DndWindowEvent::Drop)));
-        }
-
-        fn leaves(&mut self) {
-            let window = make_wid(&self.window);
-            assert_eq!(self.event(DeviceEvent::Leave), Some((window, DndWindowEvent::Leave)));
+            self.sent(DeviceEvent::Drop);
+            self.sent(DeviceEvent::Leave);
         }
 
         /// The keyboard focus comes to the window, and the clipboard with it.
         fn focused(&mut self) {
             let id = self.copied.clone();
-            self.offered(&id, "text/plain");
-            assert!(self.event(DeviceEvent::Selection { id: Some(id) }).is_none());
+            self.sent(DeviceEvent::DataOffer { id: id.clone() });
+            self.sent(DeviceEvent::Selection { id: Some(id) });
+        }
+
+        /// What the windows are told in one turn of the event loop.
+        fn told(&mut self) -> Vec<Told> {
+            let shared = self.session.shared_offer.clone();
+            let mut told = shared.lock().unwrap().answers();
+            let mut now = std::mem::take(&mut self.sink);
+            self.sink.window_events = now.hold_next_drag();
+            for event in now.drain() {
+                let Event::WindowEvent { window_id, event: WindowEvent::Dnd(event) } = event else {
+                    panic!("{event:?}");
+                };
+                told.extend(self.session.telling(&event, window_id.0));
+                told.push((window_id.0, event));
+            }
+            told
         }
 
         fn shared(&self) -> std::sync::MutexGuard<'_, SharedDndOfferState> {
             self.session.shared_offer.lock().unwrap()
         }
 
-        /// The offer whose data the window gets.
-        fn asked(&self) -> Option<WlDataOffer> {
-            self.shared().asked(make_wid(&self.window))
+        /// The window asks for the data, whose source never writes unless `closed` ends it.
+        fn asks(&self) -> std::sync::mpsc::Receiver<()> {
+            let (wake, woken) = std::sync::mpsc::channel();
+            let shared = &self.session.shared_offer;
+            request_data(shared, &self.connection, self.id(), FILES, move || {
+                let _ = wake.send(());
+            });
+            woken
         }
 
-        fn finish(&self) -> bool {
-            self.shared().finish(make_wid(&self.window))
+        fn finishes(&self) -> bool {
+            self.shared().finish(self.id())
         }
 
-        /// The opcodes of what the compositor was asked of `offer` so far.
-        fn requests(&self, offer: &WlDataOffer) -> Vec<u16> {
+        /// The source of the only thing read gives `data`.
+        fn gives(&self, data: &str) {
+            for read in &mut self.shared().reads {
+                read.ended = Some(Some(data.into()));
+            }
+        }
+
+        /// The turn is over. Returns the opcodes of what the compositor was asked of `offer` so
+        /// far, but for the data.
+        fn settled(&mut self, offer: &WlDataOffer) -> Vec<u16> {
             use std::io::Read;
+            self.shared().settle();
             self.connection.flush().unwrap();
             self.server.set_nonblocking(true).unwrap();
             let mut bytes = Vec::new();
             let _ = (&self.server).read_to_end(&mut bytes);
             let word = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
-            let (mut at, mut requests) = (0, Vec::new());
+            let mut at = 0;
             while at + 8 <= bytes.len() {
-                if word(at) == offer.id().protocol_id() {
-                    requests.push(word(at + 4) as u16);
-                }
+                self.requests.push((word(at), word(at + 4) as u16));
                 at += (word(at + 4) >> 16) as usize;
             }
-            requests
+            let of = offer.id().protocol_id();
+            let requests = self.requests.iter().filter(|(id, code)| *id == of && *code != 1);
+            requests.map(|(_, code)| *code).collect()
+        }
+
+        fn data(&self, data: &str) -> Told {
+            let (mime_type, data) = (FILES.to_owned(), data.into());
+            (self.id(), DndWindowEvent::DataReceived { mime_type, data })
+        }
+
+        fn enter(&self) -> Told {
+            let mime_types = vec![FILES.to_owned()];
+            (self.id(), DndWindowEvent::Enter { x: 4., y: 5., mime_types })
+        }
+
+        fn drop_and_leave(&self) -> [Told; 2] {
+            [(self.id(), DndWindowEvent::Drop), (self.id(), DndWindowEvent::Leave)]
         }
     }
 
-    const FINISH_THEN_DESTROY: [u16; 2] = [3, 2];
-
     #[test]
-    fn a_drop_that_focuses_the_window_keeps_the_drags_offer() {
-        let Some(mut drag) = Drag::new() else { return };
-        let file = drag.file.clone();
-        // As a drop on another app's window comes, and one its compositor held back.
-        drag.enters(&file);
-        drag.drops();
-        drag.leaves();
-        drag.focused();
-        assert_eq!(drag.asked(), Some(file.clone()));
-        assert!(!drag.copied.is_alive(), "nothing reads the clipboard's here");
-        assert!(drag.finish());
-        assert_eq!(drag.requests(&file), FINISH_THEN_DESTROY);
+    fn a_drop_gives_its_data_in_either_order_our_compositor_sends_the_clipboard() {
+        for clipboard_first in [false, true] {
+            let Some(mut drag) = Drag::new() else { return };
+            let file = drag.file.clone();
+            drag.enters(&file);
+            if clipboard_first {
+                drag.focused();
+            }
+            assert_eq!(drag.told(), [drag.enter()]);
+            drag.drops();
+            if !clipboard_first {
+                drag.focused();
+            }
+            assert!(!drag.copied.is_alive(), "nothing reads the clipboard's here");
+            assert_eq!(drag.told(), drag.drop_and_leave());
+            let _woken = drag.asks();
+            assert_eq!(drag.settled(&file), [0; 0]);
+            drag.gives("file:///b");
+            assert_eq!(drag.told(), [drag.data("file:///b")]);
+            assert!(drag.finishes());
+            assert_eq!(drag.settled(&file), FINISHED);
+            assert!(!drag.finishes(), "it is finished once");
+        }
     }
 
     #[test]
-    fn a_window_focused_under_a_drag_keeps_the_drags_offer() {
-        let Some(mut drag) = Drag::new() else { return };
-        let file = drag.file.clone();
-        drag.enters(&file);
-        drag.focused();
-        assert_eq!(drag.shared().answered(make_wid(&drag.window)), Some(&file));
-        drag.drops();
-        drag.leaves();
-        assert_eq!(drag.asked(), Some(file.clone()));
-        assert!(drag.finish());
-        assert!(!drag.finish(), "it is finished once");
-        assert_eq!(drag.requests(&file), FINISH_THEN_DESTROY);
+    fn a_part_that_is_done_with_a_drop_takes_it_from_no_other() {
+        // One drop reaches every part of a window: one that does not want it says so before or
+        // after another asked for its data.
+        for done_first in [false, true] {
+            let Some(mut drag) = Drag::new() else { return };
+            let file = drag.file.clone();
+            drag.enters(&file);
+            drag.drops();
+            drag.told();
+            if done_first {
+                assert!(drag.finishes());
+            }
+            let _woken = drag.asks();
+            if !done_first {
+                assert!(drag.finishes());
+            }
+            assert_eq!(drag.settled(&file), [0; 0], "not while it is read");
+            drag.gives("file:///b");
+            assert_eq!(drag.told(), [drag.data("file:///b")]);
+            assert_eq!(drag.settled(&file), FINISHED);
+        }
     }
 
     #[test]
@@ -747,10 +956,13 @@ mod tests {
         let Some(mut drag) = Drag::new() else { return };
         let file = drag.file.clone();
         drag.enters(&file);
-        drag.leaves();
-        assert!(!file.is_alive());
-        assert_eq!(drag.asked(), None);
-        assert!(!drag.finish(), "nothing was dropped");
+        drag.told();
+        let _woken = drag.asks();
+        drag.sent(DeviceEvent::Leave);
+        // What it asked for is answered, and first.
+        assert_eq!(drag.told(), [drag.data(""), (drag.id(), DndWindowEvent::Leave)]);
+        assert!(!drag.finishes(), "nothing was dropped");
+        assert_eq!(drag.settled(&file), CANCELLED);
     }
 
     #[test]
@@ -758,64 +970,180 @@ mod tests {
         let Some(mut drag) = Drag::new() else { return };
         let (file, other_file) = (drag.file.clone(), drag.other_file.clone());
         // As one that the app itself started, whose drop it takes from what it knows of it.
-        drag.shared().source = Some(drag.source.clone());
         drag.enters(&file);
         drag.drops();
-        drag.leaves();
-        drag.shared().told();
+        drag.told();
+        assert_eq!(drag.settled(&file), [0; 0]);
         drag.enters(&other_file);
-        assert!(!file.is_alive(), "its source hears that it ended");
-        assert_eq!(drag.asked(), Some(other_file.clone()));
+        drag.told();
+        assert_eq!(drag.settled(&file), CANCELLED);
         drag.drops();
-        drag.leaves();
-        assert_eq!(drag.asked(), Some(other_file.clone()));
-        assert!(drag.finish());
-        assert_eq!(drag.requests(&other_file), FINISH_THEN_DESTROY);
+        drag.told();
+        let _woken = drag.asks();
+        assert_eq!(drag.shared().reads[0].offer, Some(other_file.clone()));
+        drag.gives("file:///other");
+        assert_eq!(drag.told(), [drag.data("file:///other")]);
+        assert!(drag.finishes());
+        assert_eq!(drag.settled(&other_file), FINISHED);
     }
 
     #[test]
-    fn a_drop_is_finished_and_not_the_drag_that_came_since() {
+    fn a_drag_over_the_window_ends_the_wait_for_the_drop_before() {
+        for came in [false, true] {
+            let Some(mut drag) = Drag::new() else { return };
+            let (file, other_file) = (drag.file.clone(), drag.other_file.clone());
+            drag.enters(&file);
+            drag.drops();
+            drag.told();
+            let woken = drag.asks();
+            drag.settled(&file);
+            // The next is over the window, and dropped, before the window is told of the data.
+            drag.enters(&other_file);
+            drag.drops();
+            if came {
+                drag.gives("file:///b");
+                // As told before the drag that came: the data is there at the same time.
+                let told = drag.told();
+                assert_eq!(told[..2], [drag.data("file:///b"), drag.enter()]);
+                assert_eq!(told[2..], drag.drop_and_leave());
+            } else {
+                let told = drag.told();
+                assert_eq!(told[..2], [drag.data(""), drag.enter()]);
+                assert_eq!(told[2..], drag.drop_and_leave());
+            }
+            // Two parts of the window are done with the first, and one asks for the second.
+            assert!(drag.finishes() && drag.finishes());
+            let _woken = drag.asks();
+            assert_eq!(drag.shared().reads[0].offer, Some(other_file.clone()));
+            let ended: &[u16] = if came { &FINISHED } else { &CANCELLED };
+            assert_eq!(drag.settled(&file), ended);
+            assert_eq!(drag.settled(&other_file), [0; 0]);
+            drag.gives("file:///other");
+            assert_eq!(drag.told(), [drag.data("file:///other")]);
+            assert!(drag.finishes());
+            assert_eq!(drag.settled(&other_file), FINISHED);
+            drop(drag);
+            // Nobody hears of the first again, whatever its source still does.
+            assert!(woken.recv_timeout(Duration::from_secs(60)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_window_that_fell_behind_answers_for_one_drag_at_a_time() {
+        let Some(mut drag) = Drag::new() else { return };
+        let (file, other_file) = (drag.file.clone(), drag.other_file.clone());
+        drag.enters(&file);
+        drag.told();
+        // All of this happened while the window drew one frame.
+        drag.drops();
+        drag.enters(&other_file);
+        drag.drops();
+        assert_eq!(drag.told(), drag.drop_and_leave());
+        let _woken = drag.asks();
+        assert_eq!(drag.shared().reads[0].offer, Some(file.clone()));
+        // What it still says to a drag is not for the drop, nor for the one it did not hear of.
+        assert_eq!(drag.shared().hovering(drag.id()), None);
+        assert_eq!(drag.shared().choosing(drag.id()), None);
+        assert_eq!(drag.settled(&file), [0; 0]);
+        assert_eq!(drag.told()[..2], [drag.data(""), drag.enter()]);
+    }
+
+    #[test]
+    fn a_drop_keeps_its_action_unless_that_is_to_ask() {
+        use crate::event::dnd_action::{ASK, COPY};
+        let Some(mut drag) = Drag::new() else { return };
+        let (file, window) = (drag.file.clone(), drag.id());
+        drag.enters(&file);
+        drag.told();
+        assert_eq!(drag.session.on_action(&file, COPY), Some(window));
+        assert_eq!(drag.shared().choosing(window), Some(&file));
+        drag.drops();
+        assert_eq!(drag.session.on_action(&file, COPY), None, "it is over no window");
+        drag.told();
+        assert_eq!(drag.shared().choosing(window), None);
+        drag.session.on_action(&file, ASK);
+        assert_eq!(drag.shared().choosing(window), Some(&file));
+        assert_eq!(drag.shared().hovering(window), None);
+    }
+
+    #[test]
+    fn the_drop_on_one_window_is_not_the_next_windows() {
+        let Some(mut drag) = Drag::new() else { return };
+        let (file, other_file) = (drag.file.clone(), drag.other_file.clone());
+        let other_window = make_wid(&drag.other_window);
+        drag.enters(&file);
+        drag.drops();
+        drag.told();
+        let _woken = drag.asks();
+        drag.settled(&file);
+        drag.enters_on(&drag.other_window.clone(), &other_file);
+        drag.drops();
+        drag.told();
+        assert!(drag.shared().finish(other_window));
+        assert_eq!(drag.settled(&other_file), FINISHED);
+        drag.gives("file:///b");
+        assert_eq!(drag.told(), [drag.data("file:///b")]);
+        assert!(drag.finishes());
+        assert_eq!(drag.settled(&file), FINISHED);
+    }
+
+    #[test]
+    fn a_window_that_closes_ends_its_drop() {
+        let Some(mut drag) = Drag::new() else { return };
+        let file = drag.file.clone();
+        drag.enters(&file);
+        drag.drops();
+        drag.told();
+        let woken = drag.asks();
+        let window = drag.id();
+        drag.shared().window_closed(window);
+        assert_eq!(drag.settled(&file), CANCELLED);
+        assert!(drag.told().is_empty());
+        assert!(woken.recv_timeout(Duration::from_secs(60)).is_err(), "it is read no more");
+    }
+
+    #[test]
+    fn asking_with_nothing_there_is_answered_too() {
+        let Some(mut drag) = Drag::new() else { return };
+        let woken = drag.asks();
+        assert_eq!(woken.try_recv(), Ok(()));
+        assert_eq!(drag.told(), [drag.data("")]);
+        assert!(!drag.finishes());
+    }
+
+    #[test]
+    fn data_that_fails_ends_its_drop_and_no_other() {
         let Some(mut drag) = Drag::new() else { return };
         let (file, other_file) = (drag.file.clone(), drag.other_file.clone());
         drag.enters(&file);
         drag.drops();
-        drag.leaves();
-        assert_eq!(drag.asked(), Some(file.clone()));
-        drag.shared().told();
+        drag.told();
+        let _woken = drag.asks();
+        drag.settled(&file);
+        drag.shared().reads[0].ended = Some(None);
         drag.enters(&other_file);
-        assert_eq!(drag.asked(), Some(other_file.clone()), "it reads the one over it");
-        assert!(drag.finish());
-        assert!(!drag.finish());
-        assert!(!file.is_alive());
-        assert!(other_file.is_alive());
-        assert!(!drag.requests(&other_file).contains(&FINISH_THEN_DESTROY[0]));
-    }
-
-    #[test]
-    fn a_window_that_fell_a_drag_behind_gets_no_data_rather_than_the_wrong() {
-        let Some(mut drag) = Drag::new() else { return };
-        let (file, other_file) = (drag.file.clone(), drag.other_file.clone());
-        drag.enters(&file);
         drag.drops();
-        drag.leaves();
-        drag.enters(&other_file);
-        assert_eq!(drag.asked(), None);
-        drag.drops();
-        assert!(!file.is_alive());
-        assert_eq!(drag.asked(), Some(other_file));
+        let told = drag.told();
+        assert_eq!(told[..2], [drag.data(""), drag.enter()]);
+        // It is done with the first, and wants nothing of the second.
+        assert!(drag.finishes());
+        assert_eq!(drag.settled(&file), CANCELLED, "nothing was taken");
+        assert_eq!(drag.settled(&other_file), [0; 0]);
+        assert_eq!(drag.shared().drops.len(), 1);
     }
 
     #[test]
     fn the_end_of_an_older_drag_of_ours_is_not_the_newer_ones() {
         let Some(mut drag) = Drag::new() else { return };
         let (older, newer) = (drag.source.clone(), drag.newer_source.clone());
-        let file = drag.file.clone();
+        let (file, window) = (drag.file.clone(), drag.id());
         drag.shared().source = Some(newer.clone());
         drag.enters(&file);
+        drag.told();
         assert_eq!(drag.session.on_source_event(&older, &SourceEvent::DndFinished), None);
         assert!(!older.is_alive());
         assert_eq!(drag.shared().source, Some(newer.clone()));
-        assert_eq!(drag.shared().answered(make_wid(&drag.window)), Some(&file));
+        assert_eq!(drag.shared().hovering(window), Some(&file));
         // Its own end is told, and touches no drag over the window.
         for (event, told) in [
             (SourceEvent::DndDropPerformed, DndWindowEvent::SourceDropPerformed),
@@ -825,87 +1153,71 @@ mod tests {
         }
         assert!(!newer.is_alive());
         assert_eq!(drag.shared().source, None);
-        assert_eq!(drag.shared().answered(make_wid(&drag.window)), Some(&file));
+        assert_eq!(drag.shared().hovering(window), Some(&file));
     }
 
     #[test]
     fn the_clipboard_takes_only_its_own_offer() {
-        for clipboard in [false, true] {
+        for id in [false, true] {
             let Some(mut drag) = Drag::new() else { return };
             let (file, copied) = (drag.file.clone(), drag.copied.clone());
-            drag.offered(&file, "text/uri-list");
-            if clipboard {
-                drag.offered(&copied, "text/plain");
-            }
-            let id = clipboard.then(|| copied.clone());
-            assert!(drag.event(DeviceEvent::Selection { id }).is_none());
-            assert_eq!(copied.is_alive(), !clipboard);
-            assert_eq!(drag.comes(&file), ["text/uri-list"]);
+            drag.sent(DeviceEvent::DataOffer { id: file.clone() });
+            drag.sent(DeviceEvent::Selection { id: id.then(|| copied.clone()) });
+            assert_eq!(copied.is_alive(), !id);
+            drag.enters(&file);
+            assert_eq!(drag.told(), [drag.enter()]);
             assert!(file.is_alive());
-            assert!(drag.session.announced.is_empty());
         }
     }
 
     #[test]
     fn a_window_does_not_wait_for_the_data_it_asks() {
         let Some(mut drag) = Drag::new() else { return };
-        let (file, window) = (drag.file.clone(), make_wid(&drag.window));
+        let file = drag.file.clone();
         drag.enters(&file);
         drag.drops();
-        let (wake, woken) = std::sync::mpsc::channel();
-        let shared = drag.session.shared_offer.clone();
+        drag.told();
         // Here it returns while the source, which holds the pipe, says nothing.
-        request_data(&shared, &drag.connection, window, "text/uri-list", move || {
-            wake.send(()).unwrap();
-        });
+        let woken = drag.asks();
         assert!(woken.try_recv().is_err());
-        assert!(shared.lock().unwrap().pending_data.is_empty());
+        assert!(drag.told().is_empty());
         // The source goes, and closes its end.
+        let (shared, data) = (drag.session.shared_offer.clone(), drag.data(""));
         drop(drag);
         woken.recv_timeout(Duration::from_secs(60)).unwrap();
-        let read = std::mem::take(&mut shared.lock().unwrap().pending_data);
-        assert_eq!(read, [(window, "text/uri-list".to_owned(), Vec::new())]);
+        assert_eq!(shared.lock().unwrap().answers(), [data]);
+        assert!(!shared.lock().unwrap().drops[0].failed, "it gave nothing, and said so");
     }
 
     #[test]
-    fn data_that_comes_after_another_drop_is_not_its_data() {
-        let Some(mut drag) = Drag::new() else { return };
-        let (file, other_file) = (drag.file.clone(), drag.other_file.clone());
-        drag.enters(&file);
-        drag.drops();
-        let (wake, woken) = std::sync::mpsc::channel::<()>();
-        let (shared, window) = (drag.session.shared_offer.clone(), make_wid(&drag.window));
-        request_data(&shared, &drag.connection, window, "text/uri-list", move || {
-            wake.send(()).unwrap();
-        });
-        drag.leaves();
-        drag.enters(&other_file);
-        drag.drops();
-        assert_eq!(drag.asked(), Some(other_file));
-        // The slow source of the first is done only now.
-        drop(drag);
-        let ended = std::sync::mpsc::RecvTimeoutError::Disconnected;
-        assert_eq!(woken.recv_timeout(Duration::from_secs(60)), Err(ended));
-        assert!(shared.lock().unwrap().pending_data.is_empty());
-    }
-
-    #[test]
-    fn data_is_read_to_its_end_unless_its_source_falls_silent() {
-        let (read, write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+    fn data_is_read_to_its_end_within_limits() {
+        const MINUTE: Duration = Duration::from_secs(60);
+        const MOMENT: Duration = Duration::from_millis(20);
+        let ample = Limits { silence: MINUTE, time: MINUTE, bytes: 1 << 20 };
         let sent: Vec<u8> = (0..200_000_u32).map(|n| n as u8).collect();
-        let parts = sent.clone();
-        let writing = std::thread::spawn(move || {
-            let mut write = std::fs::File::from(write);
-            for part in parts.chunks(90_000) {
-                std::io::Write::write_all(&mut write, part).unwrap();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        assert_eq!(read_to_end(&read, Duration::from_secs(60)).unwrap(), sent);
-        writing.join().unwrap();
-
-        let (read, _write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
-        let given_up = read_to_end(&read, Duration::from_millis(20)).unwrap_err();
-        assert_eq!(given_up.kind(), io::ErrorKind::TimedOut);
+        let reads = |limits, wanted: bool, silent: bool| {
+            let (read, write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
+            let parts = sent.clone();
+            let writing = std::thread::spawn(move || {
+                let mut write = std::fs::File::from(write);
+                for part in parts.chunks(90_000) {
+                    if std::io::Write::write_all(&mut write, part).is_err() {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                silent.then_some(write)
+            });
+            let data = read_to_end(&read, limits, || wanted).map_err(|e| e.kind());
+            drop(read);
+            drop(writing.join().unwrap());
+            data
+        };
+        assert_eq!(reads(ample, true, false), Ok(sent.clone()));
+        let failed = |limits, wanted| reads(limits, wanted, true).unwrap_err();
+        assert_eq!(failed(Limits { silence: MOMENT, ..ample }, true), io::ErrorKind::TimedOut);
+        assert_eq!(failed(Limits { time: MOMENT, ..ample }, true), io::ErrorKind::TimedOut);
+        assert_eq!(failed(Limits { bytes: 100_000, ..ample }, true), io::ErrorKind::InvalidData);
+        assert_eq!(failed(ample, false), io::ErrorKind::Interrupted);
     }
 }

@@ -28,7 +28,7 @@ use super::types::xdg_popup::{
 use crate::cursor::OnlyCursorImage;
 use crate::dpi::LogicalSize;
 use crate::error::{EventLoopError, OsError as RootOsError};
-use crate::event::{DndWindowEvent, Event, InnerSizeWriter, StartCause, WindowEvent};
+use crate::event::{Event, InnerSizeWriter, StartCause, WindowEvent};
 use crate::event_loop::{ActiveEventLoop as RootActiveEventLoop, ControlFlow, DeviceEvents};
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::platform::min_timeout;
@@ -554,16 +554,10 @@ impl<T: 'static> EventLoop<T> {
             }
         });
 
-        // Drain pending DnD data and dispatch as DataReceived events
+        // The data windows asked of a drag, or that none came.
         self.with_state(|state| {
-            let pending =
-                std::mem::take(&mut state.dnd_session.shared_offer.lock().unwrap().pending_data);
-            for (window, mime_type, data) in pending {
-                // The window that asked, whatever a drag has gone over since.
-                if state.windows.get_mut().contains_key(&window) {
-                    let received = DndWindowEvent::DataReceived { mime_type, data };
-                    buffer_sink.push_window_event(WindowEvent::Dnd(received), window);
-                }
+            for (window, answer) in state.dnd_session.shared_offer.lock().unwrap().answers() {
+                buffer_sink.push_window_event(WindowEvent::Dnd(answer), window);
             }
         });
 
@@ -579,13 +573,21 @@ impl<T: 'static> EventLoop<T> {
         // Handle non-synthetic events.
         self.with_state(|state| {
             buffer_sink.append(&mut state.events_sink);
+            state.events_sink.window_events.append(&mut buffer_sink.hold_next_drag());
         });
         for event in buffer_sink.drain() {
+            if let Event::WindowEvent { window_id, event: WindowEvent::Dnd(told) } = &event {
+                let window = window_id.0;
+                let before = self.with_state(|state| state.dnd_session.telling(told, window));
+                for (window, told) in before {
+                    let window_id = crate::window::WindowId(window);
+                    let event = WindowEvent::Dnd(told);
+                    callback(Event::WindowEvent { window_id, event }, &self.window_target);
+                }
+            }
             let event = event.map_nonuser_event().unwrap();
             callback(event, &self.window_target);
         }
-
-        self.with_state(|state| state.dnd_session.shared_offer.lock().unwrap().told());
 
         // Collect the window ids
         self.with_state(|state| {
@@ -598,6 +600,7 @@ impl<T: 'static> EventLoop<T> {
                 if window_requests.get(window_id).unwrap().take_closed() {
                     mem::drop(window_requests.remove(window_id));
                     mem::drop(state.windows.get_mut().remove(window_id));
+                    state.dnd_session.shared_offer.lock().unwrap().window_closed(*window_id);
                     return Some(WindowEvent::Destroyed);
                 }
 
@@ -636,7 +639,11 @@ impl<T: 'static> EventLoop<T> {
         callback(Event::AboutToWait, &self.window_target);
 
         // Update the window frames and schedule redraws.
-        let mut wake_up = false;
+        let mut wake_up = self.with_state(|state| {
+            state.dnd_session.shared_offer.lock().unwrap().settle();
+            // A drag held back, which is told now that the window dealt with the drop before.
+            !state.events_sink.is_empty()
+        });
         for window_id in window_ids.drain(..) {
             wake_up |= self.with_state(|state| match state.windows.get_mut().get_mut(&window_id) {
                 Some(window) => {

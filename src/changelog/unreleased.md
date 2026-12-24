@@ -87,10 +87,13 @@ changelog entry.
   mouse or keyboard is unplugged and plugged back in, and cancel the touches still down
   when the touchscreen goes away.
 - On Wayland, a drop always gives its own data: after a drag inside one of the app's windows, the
-  next drop from another app gave the data of the first. Dropped data is read without holding up
-  the event loop, and given up once its source is silent for 30 seconds.
-- On Wayland, finishing a drop no longer finishes another drag that came over the window since, and
-  each drag's offer is destroyed once it left or was finished.
+  next drop from another app gave the data of the first.
+- On Wayland, dropped data is read without holding up the event loop, and given up when its source
+  takes too long. Every request is answered with `DndWindowEvent::DataReceived`, empty when no data
+  came, before another drag comes over the window.
+- On Wayland, finishing a drop no longer finishes another drag that came over the window since, a
+  late answer to a drag no longer changes the action of its drop, and each drag's offer is destroyed
+  once it left or was finished.
 - On Wayland, a drag started without an icon no longer shows a solid white square: it
   has no icon, as `wl_data_device.start_drag` allows.
 - On iOS, update the safe area when the screen turns, in an app that adopts the UIScene lifecycle.

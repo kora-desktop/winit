@@ -2033,7 +2033,7 @@ impl WindowState {
     pub fn dnd_accept_mime_type(&self, mime_type: Option<&str>) {
         let guard = self.dnd_shared_offer.lock().unwrap();
         let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
-        if let Some(offer) = guard.answered(window) {
+        if let Some(offer) = guard.hovering(window) {
             // Get the latest pointer serial for the accept call.
             let serial = self
                 .pointers
@@ -2054,7 +2054,7 @@ impl WindowState {
     pub fn dnd_set_actions(&self, actions: u32, preferred: u32) {
         let guard = self.dnd_shared_offer.lock().unwrap();
         let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
-        if let Some(offer) = guard.answered(window) {
+        if let Some(offer) = guard.choosing(window) {
             use wayland_client::protocol::wl_data_device_manager::DndAction;
             let mut wl_actions = DndAction::empty();
             if actions & 1 != 0 {
@@ -2087,7 +2087,7 @@ impl WindowState {
     pub fn dnd_finish(&self) {
         let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
         if self.dnd_shared_offer.lock().unwrap().finish(window) {
-            tracing::info!("DnD: finished the drop");
+            tracing::debug!("DnD: the window is done with the drop");
         } else {
             tracing::warn!("DnD: finish called with no drop on the window");
         }
@@ -2095,8 +2095,8 @@ impl WindowState {
 
     /// Request data from the current DnD offer for the specified MIME type.
     ///
-    /// Once read, it waits in `SharedDndOfferState::pending_data` for the event loop, which
-    /// `wake` wakes, to dispatch it as `DndWindowEvent::DataReceived`.
+    /// Once it is there the event loop, which `wake` wakes, hands it over as
+    /// `DndWindowEvent::DataReceived`.
     pub fn dnd_request_data(&self, mime_type: &str, wake: calloop::ping::Ping) {
         let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
         let shared = &self.dnd_shared_offer;
