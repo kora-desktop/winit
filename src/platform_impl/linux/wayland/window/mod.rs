@@ -758,7 +758,9 @@ impl Window {
     /// Signal that the destination has finished processing the drop.
     #[inline]
     pub fn dnd_finish(&self) {
-        self.window_state.lock().unwrap().dnd_finish()
+        self.window_state.lock().unwrap().dnd_finish();
+        // The drop ends with the loop's iteration, which can be over for a caller elsewhere.
+        self.event_loop_awakener.ping();
     }
 
     /// Request data from the current DnD offer for the specified MIME type.
