@@ -13,7 +13,7 @@ use sctk::reexports::client::protocol::wl_seat::WlSeat;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{delegate_dispatch, Connection, Dispatch, Proxy, QueueHandle};
 use wayland_backend::client::ObjectData;
-use wayland_client::protocol::wl_data_device::WlDataDevice;
+use wayland_client::protocol::wl_data_device::{Event as DeviceEvent, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
 use wayland_client::protocol::wl_data_source::WlDataSource;
@@ -80,6 +80,10 @@ pub struct DndSessionState {
     /// Shared reference to the current drag offer.
     /// This is wrapped in Arc<Mutex<>> so WindowState can also access it.
     pub shared_offer: std::sync::Arc<std::sync::Mutex<SharedDndOfferState>>,
+    /// The newest offer and its MIME types, until the event after them says what it is for.
+    /// The clipboard is offered on the same device, whenever the keyboard focus comes to a
+    /// window: on a drop too, while the drag's own offer is still needed.
+    pub announced: Option<(WlDataOffer, Vec<String>)>,
     /// MIME types from the current offer.
     pub offer_mime_types: Vec<String>,
     /// The window currently under the drag cursor.
@@ -102,6 +106,7 @@ impl Default for DndSessionState {
             shared_offer: std::sync::Arc::new(
                 std::sync::Mutex::new(SharedDndOfferState::default()),
             ),
+            announced: None,
             offer_mime_types: Vec::new(),
             focused_window: None,
             icon_surface: None,
@@ -217,6 +222,74 @@ impl Dispatch<WlDataDeviceManager, GlobalData, WinitState> for WaylandDndManager
 // Dispatch: WlDataDevice
 // ---------------------------------------------------------------------------
 
+impl DndSessionState {
+    /// What a data device's event changes, and what the window under the drag is told of it.
+    fn on_device_event(&mut self, event: DeviceEvent) -> Option<(WindowId, DndWindowEvent)> {
+        match event {
+            DeviceEvent::DataOffer { id } => {
+                tracing::debug!("DnD: new data offer");
+                self.announced = Some((id, Vec::new()));
+                None
+            },
+            DeviceEvent::Enter { surface, x, y, id, .. } => {
+                let window_id = crate::platform_impl::wayland::make_wid(&surface);
+                self.focused_window = Some(window_id);
+                // Reset per-drag destination state (a purely external drag never
+                // fires our source-side cleanup, so these would otherwise leak into
+                // the next drag and misroute its DataReceived).
+                self.drop_received = false;
+                self.drop_window = None;
+                let mime_types = match self.announced.take() {
+                    Some((offer, mime_types)) if id.as_ref() == Some(&offer) => mime_types,
+                    _ => Vec::new(),
+                };
+                self.shared_offer.lock().unwrap().current_offer = id;
+                self.offer_mime_types.clone_from(&mime_types);
+                tracing::info!(?window_id, x, y, ?mime_types, "DnD: enter");
+                Some((window_id, DndWindowEvent::Enter { x, y, mime_types }))
+            },
+            DeviceEvent::Motion { x, y, .. } => {
+                self.focused_window.map(|wid| (wid, DndWindowEvent::Motion { x, y }))
+            },
+            DeviceEvent::Leave => {
+                // Only clear the offer on leave if no drop was received.
+                // After Drop, the offer must stay alive for the client to call finish().
+                if !self.drop_received {
+                    self.shared_offer.lock().unwrap().current_offer = None;
+                    self.offer_mime_types.clear();
+                }
+                let wid = self.focused_window.take()?;
+                tracing::debug!(?wid, drop_received = self.drop_received, "DnD: leave");
+                Some((wid, DndWindowEvent::Leave))
+            },
+            DeviceEvent::Drop => {
+                self.drop_received = true;
+                // Capture the drop window now — the Leave that follows clears
+                // `focused_window` before the requested data arrives.
+                self.drop_window = self.focused_window;
+                let wid = self.focused_window?;
+                tracing::debug!(?wid, "DnD: drop");
+                Some((wid, DndWindowEvent::Drop))
+            },
+            DeviceEvent::Selection { .. } => {
+                // The clipboard's offer is not a drag's, and nothing here reads it.
+                if let Some((offer, _)) = self.announced.take() {
+                    offer.destroy();
+                }
+                None
+            },
+            _ => None,
+        }
+    }
+
+    /// `offer` holds `mime_type` too.
+    fn on_offered(&mut self, offer: &WlDataOffer, mime_type: String) {
+        if let Some((_, types)) = self.announced.as_mut().filter(|(new, _)| new == offer) {
+            types.push(mime_type);
+        }
+    }
+}
+
 impl Dispatch<WlDataDevice, DndDeviceData, WinitState> for WaylandDndManager {
     fn event(
         state: &mut WinitState,
@@ -226,71 +299,8 @@ impl Dispatch<WlDataDevice, DndDeviceData, WinitState> for WaylandDndManager {
         _conn: &Connection,
         _qhandle: &QueueHandle<WinitState>,
     ) {
-        use wayland_client::protocol::wl_data_device::Event as DdEvent;
-
-        let session = &mut state.dnd_session;
-
-        match event {
-            DdEvent::DataOffer { id } => {
-                // A new data offer appeared — start of a new incoming drag. Store it
-                // and reset per-drag destination state (a purely external drag never
-                // fires our source-side cleanup, so these would otherwise leak into
-                // the next drag and misroute its DataReceived).
-                tracing::debug!("DnD: new data offer");
-                session.drop_received = false;
-                session.drop_window = None;
-                session.shared_offer.lock().unwrap().current_offer = Some(id);
-                session.offer_mime_types.clear();
-            },
-            DdEvent::Enter { surface, x, y, .. } => {
-                let window_id = crate::platform_impl::wayland::make_wid(&surface);
-                session.focused_window = Some(window_id);
-
-                let mime_types = session.offer_mime_types.clone();
-                tracing::info!(?window_id, x, y, ?mime_types, "DnD: enter");
-
-                state.events_sink.push_window_event(
-                    WindowEvent::Dnd(DndWindowEvent::Enter { x, y, mime_types }),
-                    window_id,
-                );
-            },
-            DdEvent::Motion { x, y, .. } => {
-                if let Some(wid) = session.focused_window {
-                    state
-                        .events_sink
-                        .push_window_event(WindowEvent::Dnd(DndWindowEvent::Motion { x, y }), wid);
-                }
-            },
-            DdEvent::Leave => {
-                if let Some(wid) = session.focused_window.take() {
-                    tracing::debug!(?wid, drop_received = session.drop_received, "DnD: leave");
-                    state
-                        .events_sink
-                        .push_window_event(WindowEvent::Dnd(DndWindowEvent::Leave), wid);
-                }
-                // Only clear the offer on leave if no drop was received.
-                // After Drop, the offer must stay alive for the client to call finish().
-                if !session.drop_received {
-                    session.shared_offer.lock().unwrap().current_offer = None;
-                    session.offer_mime_types.clear();
-                }
-            },
-            DdEvent::Drop => {
-                session.drop_received = true;
-                // Capture the drop window now — the Leave that follows clears
-                // `focused_window` before the requested data arrives.
-                session.drop_window = session.focused_window;
-                if let Some(wid) = session.focused_window {
-                    tracing::debug!(?wid, "DnD: drop");
-                    state
-                        .events_sink
-                        .push_window_event(WindowEvent::Dnd(DndWindowEvent::Drop), wid);
-                }
-            },
-            DdEvent::Selection { .. } => {
-                // Selection (clipboard) — not relevant for DnD.
-            },
-            _ => {},
+        if let Some((window_id, told)) = state.dnd_session.on_device_event(event) {
+            state.events_sink.push_window_event(WindowEvent::Dnd(told), window_id);
         }
     }
 
@@ -310,7 +320,7 @@ impl Dispatch<WlDataDevice, DndDeviceData, WinitState> for WaylandDndManager {
 impl Dispatch<WlDataOffer, (), WinitState> for WaylandDndManager {
     fn event(
         state: &mut WinitState,
-        _proxy: &WlDataOffer,
+        proxy: &WlDataOffer,
         event: <WlDataOffer as Proxy>::Event,
         _data: &(),
         _conn: &Connection,
@@ -321,7 +331,7 @@ impl Dispatch<WlDataOffer, (), WinitState> for WaylandDndManager {
         match event {
             OfferEvent::Offer { mime_type } => {
                 tracing::trace!(mime_type, "DnD offer: mime type");
-                state.dnd_session.offer_mime_types.push(mime_type);
+                state.dnd_session.on_offered(proxy, mime_type);
             },
             OfferEvent::SourceActions { source_actions } => {
                 tracing::trace!(?source_actions, "DnD offer: source actions");
@@ -473,3 +483,114 @@ delegate_dispatch!(WinitState: [WlDataDeviceManager: GlobalData] => WaylandDndMa
 delegate_dispatch!(WinitState: [WlDataDevice: DndDeviceData] => WaylandDndManager);
 delegate_dispatch!(WinitState: [WlDataOffer: ()] => WaylandDndManager);
 delegate_dispatch!(WinitState: [WlDataSource: DndSourceData] => WaylandDndManager);
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use wayland_client::protocol::wl_registry::WlRegistry;
+
+    use super::*;
+    use crate::platform_impl::wayland::make_wid;
+
+    struct Proxies;
+    wayland_client::delegate_noop!(Proxies: ignore WlRegistry);
+    wayland_client::delegate_noop!(Proxies: ignore WlSurface);
+    wayland_client::delegate_noop!(Proxies: ignore WlDataOffer);
+
+    struct Drag {
+        session: DndSessionState,
+        window: WlSurface,
+        file: WlDataOffer,
+        copied: WlDataOffer,
+        _server: UnixStream,
+        _connection: Connection,
+    }
+
+    impl Drag {
+        /// None without a libwayland-client to load, as on CI's 32-bit Linux runners.
+        fn new() -> Option<Self> {
+            let (client, server) = UnixStream::pair().unwrap();
+            let connection = match Connection::from_socket(client) {
+                Ok(connection) => connection,
+                Err(wayland_client::ConnectError::NoWaylandLib) => {
+                    eprintln!("SKIPPED: there is no libwayland-client to load");
+                    return None;
+                },
+                Err(err) => panic!("{err}"),
+            };
+            let queue = connection.new_event_queue::<Proxies>();
+            let registry = connection.display().get_registry(&queue.handle(), ());
+            Some(Self {
+                session: DndSessionState::default(),
+                window: registry.bind(1, 1, &queue.handle(), ()),
+                file: registry.bind(2, 3, &queue.handle(), ()),
+                copied: registry.bind(3, 3, &queue.handle(), ()),
+                _server: server,
+                _connection: connection,
+            })
+        }
+
+        fn event(&mut self, event: DeviceEvent) -> Option<(WindowId, DndWindowEvent)> {
+            self.session.on_device_event(event)
+        }
+
+        /// A file is dragged onto the window.
+        fn enters(&mut self) {
+            let (offer, surface) = (self.file.clone(), self.window.clone());
+            assert!(self.event(DeviceEvent::DataOffer { id: offer.clone() }).is_none());
+            self.session.on_offered(&offer, "text/uri-list".into());
+            let entered = DeviceEvent::Enter { serial: 1, surface, x: 4., y: 5., id: Some(offer) };
+            let (window, told) = self.event(entered).unwrap();
+            assert_eq!(window, make_wid(&self.window));
+            let mime_types = vec!["text/uri-list".to_owned()];
+            assert_eq!(told, DndWindowEvent::Enter { x: 4., y: 5., mime_types });
+        }
+
+        /// The keyboard focus comes to the window, and the clipboard with it.
+        fn focused(&mut self) {
+            let id = self.copied.clone();
+            assert!(self.event(DeviceEvent::DataOffer { id: id.clone() }).is_none());
+            self.session.on_offered(&id, "text/plain".into());
+            assert!(self.event(DeviceEvent::Selection { id: Some(id) }).is_none());
+        }
+
+        fn offer(&self) -> Option<WlDataOffer> {
+            self.session.shared_offer.lock().unwrap().current_offer.clone()
+        }
+    }
+
+    #[test]
+    fn a_drop_that_focuses_the_window_keeps_the_drags_offer() {
+        let Some(mut drag) = Drag::new() else { return };
+        drag.enters();
+        let window = Some(make_wid(&drag.window));
+        assert_eq!(drag.event(DeviceEvent::Drop), window.map(|w| (w, DndWindowEvent::Drop)));
+        drag.focused();
+        assert_eq!(drag.event(DeviceEvent::Leave), window.map(|w| (w, DndWindowEvent::Leave)));
+        assert_eq!(drag.offer(), Some(drag.file.clone()));
+        assert_eq!(drag.session.drop_window, window);
+    }
+
+    #[test]
+    fn a_window_focused_under_a_drag_keeps_the_drags_offer() {
+        let Some(mut drag) = Drag::new() else { return };
+        drag.enters();
+        drag.focused();
+        assert_eq!(drag.offer(), Some(drag.file.clone()));
+        assert_eq!(drag.session.offer_mime_types, ["text/uri-list"]);
+        // Gone without a drop, the offer goes too.
+        assert!(drag.event(DeviceEvent::Leave).is_some());
+        assert_eq!(drag.offer(), None);
+    }
+
+    #[test]
+    fn the_clipboard_is_no_drag() {
+        let Some(mut drag) = Drag::new() else { return };
+        drag.focused();
+        assert_eq!(drag.offer(), None);
+        assert!(drag.session.announced.is_none());
+        drag.enters();
+        assert_eq!(drag.offer(), Some(drag.file.clone()));
+    }
+}
