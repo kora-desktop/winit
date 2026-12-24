@@ -21,6 +21,7 @@ use sctk::reexports::client::{globals, Connection, QueueHandle};
 use sctk::shell::xdg::popup::Popup;
 use tracing::warn;
 
+use super::types::wayland_dnd::tell_windows;
 use super::types::xdg_popup::{
     card_rect, holds_topmost_grab, PopupId, PopupPadding, PopupPlacement, PopupSettings, PopupState,
 };
@@ -554,13 +555,6 @@ impl<T: 'static> EventLoop<T> {
             }
         });
 
-        // The data windows asked of a drag, or that none came.
-        self.with_state(|state| {
-            for (window, answer) in state.dnd_session.shared_offer.lock().unwrap().answers() {
-                buffer_sink.push_window_event(WindowEvent::Dnd(answer), window);
-            }
-        });
-
         // Push the events directly from the window.
         self.with_state(|state| {
             buffer_sink.append(&mut state.window_events_sink.lock().unwrap());
@@ -571,23 +565,16 @@ impl<T: 'static> EventLoop<T> {
         }
 
         // Handle non-synthetic events.
-        self.with_state(|state| {
-            buffer_sink.append(&mut state.events_sink);
-            state.events_sink.window_events.append(&mut buffer_sink.hold_next_drag());
-        });
-        for event in buffer_sink.drain() {
-            if let Event::WindowEvent { window_id, event: WindowEvent::Dnd(told) } = &event {
-                let window = window_id.0;
-                let before = self.with_state(|state| state.dnd_session.telling(told, window));
-                for (window, told) in before {
-                    let window_id = crate::window::WindowId(window);
-                    let event = WindowEvent::Dnd(told);
-                    callback(Event::WindowEvent { window_id, event }, &self.window_target);
-                }
-            }
-            let event = event.map_nonuser_event().unwrap();
-            callback(event, &self.window_target);
-        }
+        tell_windows(
+            self,
+            |event_loop| {
+                event_loop.with_state(|state| (&mut state.dnd_session, &mut state.events_sink))
+            },
+            &mut buffer_sink,
+            |event_loop, event| {
+                callback(event.map_nonuser_event().unwrap(), &event_loop.window_target)
+            },
+        );
 
         // Collect the window ids
         self.with_state(|state| {
@@ -639,11 +626,7 @@ impl<T: 'static> EventLoop<T> {
         callback(Event::AboutToWait, &self.window_target);
 
         // Update the window frames and schedule redraws.
-        let mut wake_up = self.with_state(|state| {
-            state.dnd_session.shared_offer.lock().unwrap().settle();
-            // A drag held back, which is told now that the window dealt with the drop before.
-            !state.events_sink.is_empty()
-        });
+        let mut wake_up = self.with_state(|state| state.dnd_session.end_turn(&state.events_sink));
         for window_id in window_ids.drain(..) {
             wake_up |= self.with_state(|state| match state.windows.get_mut().get_mut(&window_id) {
                 Some(window) => {

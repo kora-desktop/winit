@@ -25,7 +25,8 @@ use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
 use wayland_client::protocol::wl_data_source::{Event as SourceEvent, WlDataSource};
 
-use crate::event::{DndWindowEvent, WindowEvent};
+use crate::event::{DndWindowEvent, Event, WindowEvent};
+use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::state::WinitState;
 use crate::platform_impl::wayland::WindowId;
 
@@ -88,9 +89,8 @@ struct Dropped {
     /// The window is done with it. The source hears so once nothing is read of it any more: one
     /// part of a window can be done with a drop before another asked for its data.
     finished: bool,
-    /// Its data did not come, and its source heard that the drop ended. It is kept until the
-    /// window dealt with that, whose finish is this drop's and not the next one's.
-    failed: bool,
+    /// Some of the data the window asked for came, if only to say that there is none.
+    given: bool,
     /// The window was given all it asked for, and had its turn to finish the drop.
     settled: bool,
 }
@@ -156,7 +156,7 @@ impl SharedDndOfferState {
                 window,
                 asked: false,
                 finished: false,
-                failed: false,
+                given: false,
                 settled: false,
             });
         }
@@ -186,31 +186,32 @@ impl SharedDndOfferState {
         let dropped = self.drops.iter_mut().find(|drop| Some(&drop.offer) == read.offer.as_ref());
         if let Some(dropped) = dropped {
             dropped.asked = true;
-            if data.is_none() && !dropped.failed {
-                dropped.failed = true;
-                dropped.offer.destroy();
-            }
+            dropped.given |= data.is_some();
         }
         let data = data.unwrap_or_default();
         (read.window, DndWindowEvent::DataReceived { mime_type: read.mime_type, data })
     }
 
     /// The answers to what the windows asked for, as far as they are there.
-    pub fn answers(&mut self) -> Vec<Told> {
+    fn answers(&mut self) -> Vec<Told> {
         self.end_reads(|read| read.ended.is_some())
     }
 
-    /// The windows did what they do about all they were told: ends the drops they are done with.
-    pub fn settle(&mut self) {
+    /// The windows did what they do about all they were told: ends the drops they are done with,
+    /// and those that gave nothing of what was asked.
+    fn settle(&mut self) {
         let reads = &self.reads;
         self.drops.retain_mut(|drop| {
             drop.settled = !reads.iter().any(|read| read.offer.as_ref() == Some(&drop.offer));
-            let done = drop.settled && drop.finished;
-            if done && !drop.failed {
-                drop.offer.finish();
+            let failed = drop.asked && !drop.given;
+            let over = drop.settled && (drop.finished || failed);
+            if over {
+                if !failed {
+                    drop.offer.finish();
+                }
                 drop.offer.destroy();
             }
-            !done && !drop.failed
+            !over
         });
     }
 
@@ -221,7 +222,7 @@ impl SharedDndOfferState {
             self.leave();
         }
         self.drops.retain(|drop| {
-            if drop.window == window && !drop.failed {
+            if drop.window == window {
                 drop.offer.destroy();
             }
             drop.window != window
@@ -238,9 +239,7 @@ impl SharedDndOfferState {
     pub fn choosing(&self, window: WindowId) -> Option<&WlDataOffer> {
         let asks = |drop: &&Dropped| {
             let data = drop.offer.data::<DndOfferData>();
-            drop.window == window
-                && !drop.failed
-                && data.is_some_and(|data| data.asks.load(Ordering::Relaxed))
+            drop.window == window && data.is_some_and(|data| data.asks.load(Ordering::Relaxed))
         };
         self.hovering(window).or_else(|| self.drops.iter().rev().find(asks).map(|drop| &drop.offer))
     }
@@ -252,7 +251,7 @@ impl SharedDndOfferState {
         }
         let dropped = self.drops.iter_mut().rev().find(|drop| drop.window == window)?;
         dropped.asked = true;
-        (!dropped.failed).then(|| dropped.offer.clone())
+        Some(dropped.offer.clone())
     }
 
     /// `window` is done with the drop on it: with the first, where it is behind.
@@ -284,11 +283,13 @@ pub fn request_data(
         offer
     };
     let ends = {
-        let (shared, reading) = (shared.clone(), reading.clone());
+        // Weak: the read goes with the event loop and its windows.
+        let (shared, reading) = (Arc::downgrade(shared), reading.clone());
         move |data: io::Result<Vec<u8>>| {
             if let Err(e) = &data {
                 tracing::warn!(?e, "DnD: no data came");
             }
+            let Some(shared) = shared.upgrade() else { return };
             let mut state = shared.lock().unwrap();
             // Answered already, where its drag went meanwhile.
             let Some(id) = reading.upgrade() else { return };
@@ -316,8 +317,12 @@ pub fn request_data(
 
     let failed = ends.clone();
     let thread = std::thread::Builder::new().name("winit-dnd".into());
-    let started =
-        thread.spawn(move || ends(read_to_end(&read, LIMITS, || reading.strong_count() > 0)));
+    let started = thread.spawn(move || {
+        let data = read_to_end(&read, LIMITS, || reading.strong_count() > 0);
+        // The source is let go of first: the window may take what it is told of as over.
+        drop(read);
+        ends(data);
+    });
     if let Err(e) = started {
         failed(Err(e));
     }
@@ -385,7 +390,7 @@ pub struct DndSessionState {
 
 impl DndSessionState {
     /// `window` is about to be told `event`. Returns what it is to be told before.
-    pub fn telling(&mut self, event: &DndWindowEvent, window: WindowId) -> Vec<Told> {
+    fn telling(&mut self, event: &DndWindowEvent, window: WindowId) -> Vec<Told> {
         if !matches!(
             event,
             DndWindowEvent::Enter { .. } | DndWindowEvent::Leave | DndWindowEvent::Drop
@@ -402,6 +407,42 @@ impl DndSessionState {
             },
             None => Vec::new(),
         }
+    }
+
+    /// The windows had their turn since [`tell_windows`]. Returns whether `events` holds back a
+    /// drag, which can be told now that they dealt with the drop before it.
+    pub fn end_turn(&mut self, events: &EventSink) -> bool {
+        self.shared_offer.lock().unwrap().settle();
+        !events.is_empty()
+    }
+}
+
+/// Tells the windows, through `tell`, what came of a drag's data and then all that waits in the
+/// events' sink. `parts` reaches the drags and that sink in `event_loop`, and `buffer` is empty.
+///
+/// A drag changes for its window when that is told of it, so between two events and not before.
+pub fn tell_windows<L>(
+    event_loop: &mut L,
+    parts: for<'a> fn(&'a mut L) -> (&'a mut DndSessionState, &'a mut EventSink),
+    buffer: &mut EventSink,
+    mut tell: impl FnMut(&mut L, Event<()>),
+) {
+    let (session, events) = parts(event_loop);
+    for (window, answer) in session.shared_offer.lock().unwrap().answers() {
+        buffer.push_window_event(WindowEvent::Dnd(answer), window);
+    }
+    buffer.append(events);
+    events.window_events.append(&mut buffer.hold_next_drag());
+
+    for event in buffer.drain() {
+        if let Event::WindowEvent { window_id, event: WindowEvent::Dnd(told) } = &event {
+            let before = parts(event_loop).0.telling(told, window_id.0);
+            for (window, told) in before {
+                let window_id = crate::window::WindowId(window);
+                tell(event_loop, Event::WindowEvent { window_id, event: WindowEvent::Dnd(told) });
+            }
+        }
+        tell(event_loop, event);
     }
 }
 
@@ -709,15 +750,16 @@ delegate_dispatch!(WinitState: [WlDataSource: DndSourceData] => WaylandDndManage
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::io::{ErrorKind, Write};
     use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 
+    use rustix::net::{recvmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
     use wayland_client::protocol::wl_registry::WlRegistry;
 
     use super::*;
     use crate::platform_impl::wayland::make_wid;
-
-    use crate::event::Event;
-    use crate::platform_impl::wayland::event_loop::sink::EventSink;
 
     struct Proxies;
     wayland_client::delegate_noop!(Proxies: ignore WlRegistry);
@@ -737,6 +779,7 @@ mod tests {
     }
 
     const FILES: &str = "text/uri-list";
+    const WORDS: &str = "text/plain";
     const FINISHED: [u16; 2] = [3, 2];
     const CANCELLED: [u16; 1] = [2];
 
@@ -753,6 +796,10 @@ mod tests {
         newer_source: WlDataSource,
         /// The requests the compositor got, by the object they are of.
         requests: Vec<(u32, u16)>,
+        /// The ends the sources write to, of the data asked for and not looked at yet.
+        pipes: VecDeque<File>,
+        /// The last turn left a drag to tell.
+        more: bool,
         server: UnixStream,
         connection: Connection,
     }
@@ -784,6 +831,8 @@ mod tests {
                 source: registry.bind(6, 3, &handle, ()),
                 newer_source: registry.bind(7, 3, &handle, ()),
                 requests: Vec::new(),
+                pipes: VecDeque::new(),
+                more: false,
                 server,
                 connection,
             })
@@ -827,17 +876,16 @@ mod tests {
 
         /// What the windows are told in one turn of the event loop.
         fn told(&mut self) -> Vec<Told> {
-            let shared = self.session.shared_offer.clone();
-            let mut told = shared.lock().unwrap().answers();
-            let mut now = std::mem::take(&mut self.sink);
-            self.sink.window_events = now.hold_next_drag();
-            for event in now.drain() {
+            fn parts(drag: &mut Drag) -> (&mut DndSessionState, &mut EventSink) {
+                (&mut drag.session, &mut drag.sink)
+            }
+            let mut told = Vec::new();
+            tell_windows(self, parts, &mut EventSink::new(), |_, event| {
                 let Event::WindowEvent { window_id, event: WindowEvent::Dnd(event) } = event else {
                     panic!("{event:?}");
                 };
-                told.extend(self.session.telling(&event, window_id.0));
                 told.push((window_id.0, event));
-            }
+            });
             told
         }
 
@@ -845,42 +893,57 @@ mod tests {
             self.session.shared_offer.lock().unwrap()
         }
 
-        /// The window asks for the data, whose source never writes unless `closed` ends it.
-        fn asks(&self) -> std::sync::mpsc::Receiver<()> {
-            let (wake, woken) = std::sync::mpsc::channel();
+        /// The window asks for the data as `mime_type`. Its source is silent until it `gives`.
+        fn asks_as(&mut self, mime_type: &str) -> Asked {
+            let (wake, woken) = channel();
             let shared = &self.session.shared_offer;
-            request_data(shared, &self.connection, self.id(), FILES, move || {
+            request_data(shared, &self.connection, self.id(), mime_type, move || {
                 let _ = wake.send(());
             });
-            woken
+            self.receives();
+            Asked { pipe: self.pipes.pop_front(), woken }
+        }
+
+        fn asks(&mut self) -> Asked {
+            self.asks_as(FILES)
         }
 
         fn finishes(&self) -> bool {
             self.shared().finish(self.id())
         }
 
-        /// The source of the only thing read gives `data`.
-        fn gives(&self, data: &str) {
-            for read in &mut self.shared().reads {
-                read.ended = Some(Some(data.into()));
-            }
-        }
-
-        /// The turn is over. Returns the opcodes of what the compositor was asked of `offer` so
-        /// far, but for the data.
-        fn settled(&mut self, offer: &WlDataOffer) -> Vec<u16> {
-            use std::io::Read;
-            self.shared().settle();
+        /// Takes what the compositor was sent, and the pipes with it: read without them, they
+        /// would be closed.
+        fn receives(&mut self) {
             self.connection.flush().unwrap();
-            self.server.set_nonblocking(true).unwrap();
             let mut bytes = Vec::new();
-            let _ = (&self.server).read_to_end(&mut bytes);
+            loop {
+                let mut part = [0; 4096];
+                let mut space = [0; rustix::cmsg_space!(ScmRights(8))];
+                let mut control = RecvAncillaryBuffer::new(&mut space);
+                let into = &mut [io::IoSliceMut::new(&mut part)];
+                let flags = RecvFlags::DONTWAIT | RecvFlags::CMSG_CLOEXEC;
+                let Ok(got) = recvmsg(&self.server, into, &mut control, flags) else { break };
+                for message in control.drain() {
+                    if let RecvAncillaryMessage::ScmRights(pipes) = message {
+                        self.pipes.extend(pipes.map(File::from));
+                    }
+                }
+                bytes.extend_from_slice(&part[..got.bytes]);
+            }
             let word = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
             let mut at = 0;
             while at + 8 <= bytes.len() {
                 self.requests.push((word(at), word(at + 4) as u16));
                 at += (word(at + 4) >> 16) as usize;
             }
+        }
+
+        /// The turn is over. Returns the opcodes of what the compositor was asked of `offer` so
+        /// far, but for the data.
+        fn settled(&mut self, offer: &WlDataOffer) -> Vec<u16> {
+            self.more = self.session.end_turn(&self.sink);
+            self.receives();
             let of = offer.id().protocol_id();
             let requests = self.requests.iter().filter(|(id, code)| *id == of && *code != 1);
             requests.map(|(_, code)| *code).collect()
@@ -901,6 +964,29 @@ mod tests {
         }
     }
 
+    /// Data the window asked for, as its source sees it.
+    struct Asked {
+        /// Where the source writes, or none where nothing could be asked.
+        pipe: Option<File>,
+        woken: Receiver<()>,
+    }
+
+    impl Asked {
+        /// The source gives `data` and is done, and the event loop is woken.
+        fn gives(self, data: &str) {
+            self.pipe.unwrap().write_all(data.as_bytes()).unwrap();
+            self.woken.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+
+        /// The read ends by itself, long before its silent source is given up, and wakes nobody.
+        fn stops(self) {
+            let woken = self.woken.recv_timeout(LIMITS.silence / 2);
+            assert_eq!(woken, Err(RecvTimeoutError::Disconnected));
+            let kept = self.pipe.unwrap().write_all(b"file:///b");
+            assert_eq!(kept.unwrap_err().kind(), ErrorKind::BrokenPipe);
+        }
+    }
+
     #[test]
     fn a_drop_gives_its_data_in_either_order_our_compositor_sends_the_clipboard() {
         for clipboard_first in [false, true] {
@@ -917,9 +1003,9 @@ mod tests {
             }
             assert!(!drag.copied.is_alive(), "nothing reads the clipboard's here");
             assert_eq!(drag.told(), drag.drop_and_leave());
-            let _woken = drag.asks();
+            let asked = drag.asks();
             assert_eq!(drag.settled(&file), [0; 0]);
-            drag.gives("file:///b");
+            asked.gives("file:///b");
             assert_eq!(drag.told(), [drag.data("file:///b")]);
             assert!(drag.finishes());
             assert_eq!(drag.settled(&file), FINISHED);
@@ -940,12 +1026,12 @@ mod tests {
             if done_first {
                 assert!(drag.finishes());
             }
-            let _woken = drag.asks();
+            let asked = drag.asks();
             if !done_first {
                 assert!(drag.finishes());
             }
             assert_eq!(drag.settled(&file), [0; 0], "not while it is read");
-            drag.gives("file:///b");
+            asked.gives("file:///b");
             assert_eq!(drag.told(), [drag.data("file:///b")]);
             assert_eq!(drag.settled(&file), FINISHED);
         }
@@ -957,12 +1043,13 @@ mod tests {
         let file = drag.file.clone();
         drag.enters(&file);
         drag.told();
-        let _woken = drag.asks();
+        let asked = drag.asks();
         drag.sent(DeviceEvent::Leave);
         // What it asked for is answered, and first.
         assert_eq!(drag.told(), [drag.data(""), (drag.id(), DndWindowEvent::Leave)]);
         assert!(!drag.finishes(), "nothing was dropped");
         assert_eq!(drag.settled(&file), CANCELLED);
+        asked.stops();
     }
 
     #[test]
@@ -979,9 +1066,9 @@ mod tests {
         assert_eq!(drag.settled(&file), CANCELLED);
         drag.drops();
         drag.told();
-        let _woken = drag.asks();
+        let asked = drag.asks();
         assert_eq!(drag.shared().reads[0].offer, Some(other_file.clone()));
-        drag.gives("file:///other");
+        asked.gives("file:///other");
         assert_eq!(drag.told(), [drag.data("file:///other")]);
         assert!(drag.finishes());
         assert_eq!(drag.settled(&other_file), FINISHED);
@@ -995,36 +1082,36 @@ mod tests {
             drag.enters(&file);
             drag.drops();
             drag.told();
-            let woken = drag.asks();
+            let asked = drag.asks();
             drag.settled(&file);
             // The next is over the window, and dropped, before the window is told of the data.
             drag.enters(&other_file);
             drag.drops();
-            if came {
-                drag.gives("file:///b");
-                // As told before the drag that came: the data is there at the same time.
-                let told = drag.told();
-                assert_eq!(told[..2], [drag.data("file:///b"), drag.enter()]);
-                assert_eq!(told[2..], drag.drop_and_leave());
+            let silent = if came {
+                asked.gives("file:///b");
+                None
             } else {
-                let told = drag.told();
-                assert_eq!(told[..2], [drag.data(""), drag.enter()]);
-                assert_eq!(told[2..], drag.drop_and_leave());
-            }
+                Some(asked)
+            };
+            let data = if came { "file:///b" } else { "" };
+            let told = drag.told();
+            assert_eq!(told[..2], [drag.data(data), drag.enter()]);
+            assert_eq!(told[2..], drag.drop_and_leave());
             // Two parts of the window are done with the first, and one asks for the second.
             assert!(drag.finishes() && drag.finishes());
-            let _woken = drag.asks();
+            let asked = drag.asks();
             assert_eq!(drag.shared().reads[0].offer, Some(other_file.clone()));
             let ended: &[u16] = if came { &FINISHED } else { &CANCELLED };
             assert_eq!(drag.settled(&file), ended);
             assert_eq!(drag.settled(&other_file), [0; 0]);
-            drag.gives("file:///other");
+            asked.gives("file:///other");
             assert_eq!(drag.told(), [drag.data("file:///other")]);
             assert!(drag.finishes());
             assert_eq!(drag.settled(&other_file), FINISHED);
-            drop(drag);
             // Nobody hears of the first again, whatever its source still does.
-            assert!(woken.recv_timeout(Duration::from_secs(60)).is_err());
+            if let Some(silent) = silent {
+                silent.stops();
+            }
         }
     }
 
@@ -1039,13 +1126,16 @@ mod tests {
         drag.enters(&other_file);
         drag.drops();
         assert_eq!(drag.told(), drag.drop_and_leave());
-        let _woken = drag.asks();
+        let _asked = drag.asks();
         assert_eq!(drag.shared().reads[0].offer, Some(file.clone()));
         // What it still says to a drag is not for the drop, nor for the one it did not hear of.
         assert_eq!(drag.shared().hovering(drag.id()), None);
         assert_eq!(drag.shared().choosing(drag.id()), None);
         assert_eq!(drag.settled(&file), [0; 0]);
+        assert!(drag.more, "the loop goes on at once");
         assert_eq!(drag.told()[..2], [drag.data(""), drag.enter()]);
+        drag.settled(&file);
+        assert!(!drag.more);
     }
 
     #[test]
@@ -1074,14 +1164,14 @@ mod tests {
         drag.enters(&file);
         drag.drops();
         drag.told();
-        let _woken = drag.asks();
+        let asked = drag.asks();
         drag.settled(&file);
         drag.enters_on(&drag.other_window.clone(), &other_file);
         drag.drops();
         drag.told();
         assert!(drag.shared().finish(other_window));
         assert_eq!(drag.settled(&other_file), FINISHED);
-        drag.gives("file:///b");
+        asked.gives("file:///b");
         assert_eq!(drag.told(), [drag.data("file:///b")]);
         assert!(drag.finishes());
         assert_eq!(drag.settled(&file), FINISHED);
@@ -1094,19 +1184,32 @@ mod tests {
         drag.enters(&file);
         drag.drops();
         drag.told();
-        let woken = drag.asks();
+        let asked = drag.asks();
         let window = drag.id();
         drag.shared().window_closed(window);
         assert_eq!(drag.settled(&file), CANCELLED);
         assert!(drag.told().is_empty());
-        assert!(woken.recv_timeout(Duration::from_secs(60)).is_err(), "it is read no more");
+        asked.stops();
+    }
+
+    #[test]
+    fn a_read_goes_with_the_event_loop() {
+        let Some(mut drag) = Drag::new() else { return };
+        let file = drag.file.clone();
+        drag.enters(&file);
+        drag.drops();
+        drag.told();
+        let asked = drag.asks();
+        drop(drag);
+        asked.stops();
     }
 
     #[test]
     fn asking_with_nothing_there_is_answered_too() {
         let Some(mut drag) = Drag::new() else { return };
-        let woken = drag.asks();
-        assert_eq!(woken.try_recv(), Ok(()));
+        let asked = drag.asks();
+        assert!(asked.pipe.is_none());
+        assert_eq!(asked.woken.try_recv(), Ok(()));
         assert_eq!(drag.told(), [drag.data("")]);
         assert!(!drag.finishes());
     }
@@ -1118,7 +1221,7 @@ mod tests {
         drag.enters(&file);
         drag.drops();
         drag.told();
-        let _woken = drag.asks();
+        let _asked = drag.asks();
         drag.settled(&file);
         drag.shared().reads[0].ended = Some(None);
         drag.enters(&other_file);
@@ -1130,6 +1233,31 @@ mod tests {
         assert_eq!(drag.settled(&file), CANCELLED, "nothing was taken");
         assert_eq!(drag.settled(&other_file), [0; 0]);
         assert_eq!(drag.shared().drops.len(), 1);
+    }
+
+    #[test]
+    fn a_drop_fails_only_when_no_type_asked_of_it_comes() {
+        for words_come in [true, false] {
+            let Some(mut drag) = Drag::new() else { return };
+            let file = drag.file.clone();
+            drag.enters(&file);
+            drag.drops();
+            drag.told();
+            let (_files, words) = (drag.asks(), drag.asks_as(WORDS));
+            drag.settled(&file);
+            drag.shared().reads[0].ended = Some(None);
+            assert_eq!(drag.told(), [drag.data("")]);
+            assert!(drag.finishes());
+            assert_eq!(drag.settled(&file), [0; 0], "the other is still read");
+            if words_come {
+                words.gives("b");
+            } else {
+                drag.shared().reads[0].ended = Some(None);
+            }
+            assert_eq!(drag.told().len(), 1);
+            let ended: &[u16] = if words_come { &FINISHED } else { &CANCELLED };
+            assert_eq!(drag.settled(&file), ended);
+        }
     }
 
     #[test]
@@ -1178,15 +1306,14 @@ mod tests {
         drag.drops();
         drag.told();
         // Here it returns while the source, which holds the pipe, says nothing.
-        let woken = drag.asks();
-        assert!(woken.try_recv().is_err());
+        let asked = drag.asks();
+        assert!(asked.woken.try_recv().is_err());
         assert!(drag.told().is_empty());
-        // The source goes, and closes its end.
-        let (shared, data) = (drag.session.shared_offer.clone(), drag.data(""));
-        drop(drag);
-        woken.recv_timeout(Duration::from_secs(60)).unwrap();
-        assert_eq!(shared.lock().unwrap().answers(), [data]);
-        assert!(!shared.lock().unwrap().drops[0].failed, "it gave nothing, and said so");
+        // The source closes its end: it gives nothing, and said so.
+        asked.gives("");
+        assert_eq!(drag.told(), [drag.data("")]);
+        assert!(drag.finishes());
+        assert_eq!(drag.settled(&file), FINISHED);
     }
 
     #[test]
@@ -1199,9 +1326,9 @@ mod tests {
             let (read, write) = pipe_with(PipeFlags::CLOEXEC).unwrap();
             let parts = sent.clone();
             let writing = std::thread::spawn(move || {
-                let mut write = std::fs::File::from(write);
+                let mut write = File::from(write);
                 for part in parts.chunks(90_000) {
-                    if std::io::Write::write_all(&mut write, part).is_err() {
+                    if write.write_all(part).is_err() {
                         return None;
                     }
                     std::thread::sleep(Duration::from_millis(5));
@@ -1215,9 +1342,9 @@ mod tests {
         };
         assert_eq!(reads(ample, true, false), Ok(sent.clone()));
         let failed = |limits, wanted| reads(limits, wanted, true).unwrap_err();
-        assert_eq!(failed(Limits { silence: MOMENT, ..ample }, true), io::ErrorKind::TimedOut);
-        assert_eq!(failed(Limits { time: MOMENT, ..ample }, true), io::ErrorKind::TimedOut);
-        assert_eq!(failed(Limits { bytes: 100_000, ..ample }, true), io::ErrorKind::InvalidData);
-        assert_eq!(failed(ample, false), io::ErrorKind::Interrupted);
+        assert_eq!(failed(Limits { silence: MOMENT, ..ample }, true), ErrorKind::TimedOut);
+        assert_eq!(failed(Limits { time: MOMENT, ..ample }, true), ErrorKind::TimedOut);
+        assert_eq!(failed(Limits { bytes: 100_000, ..ample }, true), ErrorKind::InvalidData);
+        assert_eq!(failed(ample, false), ErrorKind::Interrupted);
     }
 }
