@@ -57,7 +57,9 @@ use crate::platform_impl::wayland::types::cosmic_surface_embed::{
 };
 use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor};
 use crate::platform_impl::wayland::types::kwin_blur::{KWinBlurManager, OrgKdeKwinBlur};
-use crate::platform_impl::wayland::types::wayland_dnd::{SharedDndOfferState, WaylandDndManager};
+use crate::platform_impl::wayland::types::wayland_dnd::{
+    request_data, SharedDndOfferState, WaylandDndManager,
+};
 use crate::platform_impl::wayland::types::xdg_dialog::XdgDialog;
 use crate::platform_impl::wayland::types::xdg_foreign::ImportedToplevel;
 use crate::platform_impl::{PlatformCustomCursor, WindowId};
@@ -1967,7 +1969,8 @@ impl WindowState {
         };
 
         // Create the data source with pre-serialized payload as user_data.
-        let payload = DndSourceData { mime_types: mime_types.clone(), data: data.clone() };
+        let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
+        let payload = DndSourceData { window, mime_types: mime_types.clone(), data: data.clone() };
         let source = dnd_manager.create_data_source(&self.queue_handle, payload);
 
         // Offer MIME types.
@@ -2018,22 +2021,9 @@ impl WindowState {
             "DnD: started drag from window (wl_data_device.start_drag)"
         );
 
-        // Remember our own payload so a self-drag (a drop onto one of our own
-        // windows) can read it DIRECTLY in `dnd_request_data` instead of the pipe:
-        // the source `Send` handler runs on this same event-loop thread, so a
-        // blocking pipe read would deadlock the whole process. Also record the
-        // source window so source-side events reach the initiator. Overwriting
-        // here also ensures a new drag never inherits a previous drag's state.
-        {
-            let wid = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
-            let pairs: Vec<(String, Vec<u8>)> =
-                mime_types.iter().cloned().zip(data.iter().cloned()).collect();
-            let mut shared = self.dnd_shared_offer.lock().unwrap();
-            shared.self_source = Some(pairs);
-            shared.source_window = Some(wid);
-        }
+        // From here on, what becomes of an older drag is not this one's.
+        self.dnd_shared_offer.lock().unwrap().source = Some(source);
 
-        // Return the source info so the caller can store it in WinitState's dnd_session.
         (true, mime_types, data)
     }
 
@@ -2042,7 +2032,8 @@ impl WindowState {
     /// Pass `None` to reject the current drag.
     pub fn dnd_accept_mime_type(&self, mime_type: Option<&str>) {
         let guard = self.dnd_shared_offer.lock().unwrap();
-        if let Some(offer) = guard.current_offer.as_ref() {
+        let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
+        if let Some(offer) = guard.answered(window) {
             // Get the latest pointer serial for the accept call.
             let serial = self
                 .pointers
@@ -2062,7 +2053,8 @@ impl WindowState {
     /// Set the accepted DnD actions and preferred action.
     pub fn dnd_set_actions(&self, actions: u32, preferred: u32) {
         let guard = self.dnd_shared_offer.lock().unwrap();
-        if let Some(offer) = guard.current_offer.as_ref() {
+        let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
+        if let Some(offer) = guard.answered(window) {
             use wayland_client::protocol::wl_data_device_manager::DndAction;
             let mut wl_actions = DndAction::empty();
             if actions & 1 != 0 {
@@ -2093,82 +2085,22 @@ impl WindowState {
 
     /// Signal that the destination has finished processing the drop.
     pub fn dnd_finish(&self) {
-        let mut guard = self.dnd_shared_offer.lock().unwrap();
-        if let Some(offer) = guard.current_offer.take() {
-            offer.finish();
-            tracing::info!("DnD: finish - called offer.finish() and cleared offer");
+        let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
+        if self.dnd_shared_offer.lock().unwrap().finish(window) {
+            tracing::info!("DnD: finished the drop");
         } else {
-            tracing::warn!("DnD: finish called with no current offer");
+            tracing::warn!("DnD: finish called with no drop on the window");
         }
     }
 
     /// Request data from the current DnD offer for the specified MIME type.
     ///
-    /// The data will be stored in `SharedDndOfferState::pending_data` for the
-    /// event loop to pick up and dispatch as `DndWindowEvent::DataReceived`.
-    pub fn dnd_request_data(&self, mime_type: &str) {
-        use std::io::Read;
-        use std::os::fd::AsFd;
-
-        let mut guard = self.dnd_shared_offer.lock().unwrap();
-
-        // Self-drag fast path: if WE are the source of this drag (a drop onto one
-        // of our own windows), read the payload directly rather than via the pipe.
-        // The source's `Send` handler runs on THIS event-loop thread, so a blocking
-        // pipe read would deadlock the whole process (freezing every window).
-        if let Some(pairs) = guard.self_source.as_ref() {
-            if let Some((_, data)) = pairs.iter().find(|(m, _)| m == mime_type) {
-                let data = data.clone();
-                tracing::debug!(
-                    mime_type,
-                    bytes = data.len(),
-                    "DnD: self-drag, data read directly"
-                );
-                guard.pending_data.push((mime_type.to_string(), data));
-                return;
-            }
-        }
-
-        let Some(offer) = guard.current_offer.as_ref() else {
-            tracing::warn!("DnD: request_data called with no current offer");
-            return;
-        };
-
-        // Create a pipe for the data transfer
-        let (read_fd, write_fd) = match rustix::pipe::pipe() {
-            Ok(fds) => fds,
-            Err(e) => {
-                tracing::error!(?e, "DnD: failed to create pipe for receive");
-                return;
-            },
-        };
-
-        tracing::trace!(?mime_type, "DnD: requesting data via receive");
-
-        // Tell the source to write data to our pipe
-        offer.receive(mime_type.to_string(), write_fd.as_fd());
-
-        // Drop the write end so we get EOF when the source is done writing
-        drop(write_fd);
-
-        // We need to flush the Wayland connection so the source receives the request
-        let _ = self.connection.flush();
-
-        // Read the data from the pipe
-        let mut read_file = std::fs::File::from(read_fd);
-        let mut data = Vec::new();
-
-        // Read with a reasonable buffer - the source should have written by now
-        // after we flushed and the compositor forwarded the request
-        if let Err(e) = read_file.read_to_end(&mut data) {
-            tracing::error!(?e, "DnD: failed to read data from pipe");
-            return;
-        }
-
-        tracing::trace!(mime_type, bytes = data.len(), "DnD: received data");
-
-        // Store the data for the event loop to dispatch
-        guard.pending_data.push((mime_type.to_string(), data));
+    /// Once read, it waits in `SharedDndOfferState::pending_data` for the event loop, which
+    /// `wake` wakes, to dispatch it as `DndWindowEvent::DataReceived`.
+    pub fn dnd_request_data(&self, mime_type: &str, wake: calloop::ping::Ping) {
+        let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
+        let shared = &self.dnd_shared_offer;
+        request_data(shared, &self.connection, window, mime_type, move || wake.ping());
     }
 
     /// Set the window title to a new value.
