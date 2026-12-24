@@ -556,28 +556,13 @@ impl<T: 'static> EventLoop<T> {
 
         // Drain pending DnD data and dispatch as DataReceived events
         self.with_state(|state| {
-            let mut guard = state.dnd_session.shared_offer.lock().unwrap();
-            let pending = std::mem::take(&mut guard.pending_data);
-            drop(guard);
-
-            if !pending.is_empty() {
-                // Deliver to the window the Drop landed on (captured at Drop time),
-                // since `focused_window` was cleared by the Leave that precedes the
-                // data arriving. Fall back to focused/first only if unset.
-                let target_window = state
-                    .dnd_session
-                    .drop_window
-                    .take()
-                    .or(state.dnd_session.focused_window)
-                    .or_else(|| state.windows.borrow().keys().next().copied());
-
-                if let Some(wid) = target_window {
-                    for (mime_type, data) in pending {
-                        buffer_sink.push_window_event(
-                            WindowEvent::Dnd(DndWindowEvent::DataReceived { mime_type, data }),
-                            wid,
-                        );
-                    }
+            let pending =
+                std::mem::take(&mut state.dnd_session.shared_offer.lock().unwrap().pending_data);
+            for (window, mime_type, data) in pending {
+                // The window that asked, whatever a drag has gone over since.
+                if state.windows.get_mut().contains_key(&window) {
+                    let received = DndWindowEvent::DataReceived { mime_type, data };
+                    buffer_sink.push_window_event(WindowEvent::Dnd(received), window);
                 }
             }
         });
@@ -599,6 +584,8 @@ impl<T: 'static> EventLoop<T> {
             let event = event.map_nonuser_event().unwrap();
             callback(event, &self.window_target);
         }
+
+        self.with_state(|state| state.dnd_session.shared_offer.lock().unwrap().told());
 
         // Collect the window ids
         self.with_state(|state| {
