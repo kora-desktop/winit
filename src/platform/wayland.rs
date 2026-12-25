@@ -91,8 +91,9 @@ pub trait ActiveEventLoopExtWayland {
     /// Tells when to present to a popup.
     ///
     /// Presenting before the compositor showed the popup's last picture waits for that, for good
-    /// when nothing shows the popup any more. Ask it before each picture, but draw one of a new
-    /// size at once.
+    /// when nothing shows the popup any more. Ask it before each picture. With Vulkan, one of a
+    /// new size waits for nothing, as it goes to a new swapchain; OpenGL keeps its surface, and
+    /// waits.
     #[cfg(wayland_platform)]
     fn popup_frames(&self, popup_id: PopupId) -> Option<PopupFrames>;
 
