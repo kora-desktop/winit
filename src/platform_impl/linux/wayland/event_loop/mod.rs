@@ -541,6 +541,7 @@ impl<T: 'static> EventLoop<T> {
 
         // Drain resolved special-key gestures and dispatch them per window.
         self.with_state(|state| {
+            state.let_go_of_taken_fingers();
             for (&window_id, window) in state.windows.get_mut().iter_mut() {
                 let mut window = window.lock().unwrap();
                 for event in window.take_special_action_events() {
@@ -964,8 +965,7 @@ impl ActiveEventLoop {
                 "create_popup: parent popup isn't the topmost grab; creating this one without"
             );
         } else if settings.grab {
-            // With neither a pointer nor a finger on the window, as for a menu a key opened,
-            // the first pointer's last click.
+            // With nothing pressed on the window yet, the first pointer's last click elsewhere.
             let last_click = || {
                 let ptr = state.pointer_surfaces.values().next()?;
                 use sctk::reexports::client::Proxy;
