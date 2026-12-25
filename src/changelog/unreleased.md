@@ -75,6 +75,10 @@ changelog entry.
 - On Wayland, add `ActiveEventLoopExtWayland::popup_frames` and `PopupEvent::Shown`, which say when
   the compositor showed a popup's last picture: presenting before that waits for it, for good when
   nothing shows the popup any more.
+- On Wayland, tell of a finger that began a drag as cancelled: it never ended for the app, and went
+  on moving for it.
+- On Wayland, add `PopupFrames::present_failed`, for a picture announced and never presented.
+- On Wayland, add `PopupEvent::PointerWheel`: a popup heard nothing of the mouse wheel before.
 - On Wayland, add `PopupEvent::Touch`, a finger on a popup: only a mouse reached one before.
 - On iOS, attach new windows to the connected scene, so an app that adopts the UIScene
   lifecycle (which iOS 27 requires) shows its window.

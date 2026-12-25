@@ -740,7 +740,10 @@ impl Window {
         data: Vec<Vec<u8>>,
         icon: Option<(u32, u32, Vec<u8>, i32)>,
     ) -> (bool, Vec<String>, Vec<Vec<u8>>) {
-        self.window_state.lock().unwrap().start_drag(mime_types, actions, data, icon)
+        let drag = self.window_state.lock().unwrap().start_drag(mime_types, actions, data, icon);
+        // For the fingers it took.
+        self.event_loop_awakener.ping();
+        drag
     }
 
     /// Accept a MIME type from the current DnD offer.

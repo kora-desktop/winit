@@ -260,6 +260,9 @@ pub struct WindowState {
     /// The fingers that are down on this window.
     fingers: Held<i32>,
 
+    /// Whether a drag took them, and the app was not told yet.
+    fingers_taken: bool,
+
     /// The underlying SCTK window.
     pub window: ShellWindow,
 
@@ -339,6 +342,7 @@ impl WindowState {
             has_pending_move: None,
             last_touch_down: None,
             fingers: Held::default(),
+            fingers_taken: false,
             ime_allowed: false,
             ime_purpose: ImePurpose::Normal,
             ime_cursor_area: None,
@@ -648,6 +652,10 @@ impl WindowState {
 
     pub fn finger_up(&mut self, id: i32) {
         self.fingers.release(&id);
+    }
+
+    pub fn take_fingers_taken(&mut self) -> bool {
+        std::mem::take(&mut self.fingers_taken)
     }
 
     /// Start interacting drag resize.
@@ -1956,6 +1964,7 @@ impl WindowState {
             return (false, mime_types, data);
         };
         // The compositor keeps it from here on, and does not say when it is let go of.
+        self.fingers_taken = self.fingers.serial() == Some(serial);
         self.apply_on_pointer(|_, data| data.let_go());
         self.fingers.clear();
 
