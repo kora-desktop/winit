@@ -11,7 +11,7 @@ use sctk::reexports::client::{ConnectError, Connection, Proxy};
 use sctk::shell::xdg::window::WindowDecorations;
 
 use crate::dpi::{LogicalPosition, LogicalSize};
-use crate::event::{Event, TouchPhase, WindowEvent};
+use crate::event::{Event, MouseScrollDelta, TouchPhase, WindowEvent};
 use crate::event_loop::ControlFlow;
 use crate::platform_impl::wayland::event_loop::ActiveEventLoop;
 use crate::platform_impl::wayland::make_wid;
@@ -34,6 +34,7 @@ const REGISTRY: u32 = 2;
 const SYNC: u32 = 3;
 
 const POINTER: u32 = 1;
+const KEYBOARD: u32 = 2;
 const TOUCH: u32 = 4;
 const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
@@ -57,6 +58,7 @@ struct Desk {
     surface: u32,
     toplevel: u32,
     pointer: Option<u32>,
+    keyboard: Option<u32>,
     touch: Option<u32>,
     device: u32,
     server: UnixStream,
@@ -78,8 +80,13 @@ fn string(text: &str) -> Vec<u32> {
 }
 
 impl Desk {
-    /// None without a libwayland-client to load, as on CI's 32-bit Linux runners.
+    /// None without a libwayland-client to load, as on CI's 32-bit Linux runners, or without a
+    /// libxkbcommon where there is a keyboard.
     fn new(capabilities: u32) -> Option<Self> {
+        if capabilities & KEYBOARD != 0 && xkbcommon_dl::xkbcommon_option().is_none() {
+            eprintln!("SKIPPED: there is no libxkbcommon to load");
+            return None;
+        }
         let (client, mut server) = UnixStream::pair().unwrap();
         for (name, (interface, version)) in GLOBALS.into_iter().enumerate() {
             let global = [vec![name as u32 + 1], string(interface), vec![version]].concat();
@@ -105,6 +112,7 @@ impl Desk {
         queue.blocking_dispatch(&mut state).unwrap();
         let of_seat = &state.seats[&seat.id()];
         let pointer = of_seat.pointer.as_ref().map(|it| it.pointer().id().protocol_id());
+        let keyboard = of_seat.keyboard_state.as_ref().map(|it| it.keyboard.id().protocol_id());
         let touch = of_seat.touch.as_ref().map(|it| it.id().protocol_id());
         let device = of_seat.data_device.as_ref().unwrap().id().protocol_id();
 
@@ -137,7 +145,7 @@ impl Desk {
         };
         server.set_nonblocking(true).unwrap();
         let surface = surface.id().protocol_id();
-        Some(Self { target, window, surface, toplevel, pointer, touch, device, server })
+        Some(Self { target, window, surface, toplevel, pointer, keyboard, touch, device, server })
     }
 
     fn hears(&mut self, object: u32, opcode: u32, arguments: &[u32]) {
@@ -163,6 +171,20 @@ impl Desk {
 
     fn button(&mut self, button: u32, pressed: bool, serial: u32) {
         self.mouse(3, &[serial, 0, button, pressed.into()]);
+    }
+
+    /// The keyboard comes to `surface`, its keys without a repeat.
+    fn keys_go_to(&mut self, surface: u32, serial: u32) {
+        let keyboard = self.keyboard.unwrap();
+        self.hears(keyboard, 5, &[0, 0]);
+        self.hears(keyboard, 1, &[serial, surface, 0]);
+    }
+
+    fn key(&mut self, serial: u32) {
+        let keyboard = self.keyboard.unwrap();
+        for (pressed, serial) in [(1, serial), (0, serial + 1)] {
+            self.hears(keyboard, 3, &[serial, 0, 57, pressed]);
+        }
     }
 
     /// One event of a finger.
@@ -404,6 +426,27 @@ fn a_popup_asks_with_the_held_button_before_a_finger() {
 }
 
 #[test]
+fn a_popup_that_a_key_opens_asks_with_the_key() {
+    let Some(mut desk) = Desk::new(POINTER | KEYBOARD | TOUCH) else { return };
+    desk.keys_go_to(desk.surface, 3);
+    desk.key(5);
+    assert_eq!(desk.asks(Way::Move), None, "a key moves no window");
+    assert_eq!(desk.asks(Way::Popup), Some(5), "nothing else was ever pressed");
+
+    desk.finger_down(0, 7);
+    assert_eq!(desk.asks(Way::Popup), Some(7));
+    desk.finger_up(0, 8);
+    desk.key(9);
+    assert_eq!(desk.asks(Way::Move), Some(7));
+    assert_eq!(desk.asks(Way::Popup), Some(9), "newer than the tap");
+
+    let popup = desk.opens_popup();
+    desk.keys_go_to(desk.popup_surface(popup), 11);
+    desk.key(12);
+    assert_eq!(desk.asks(Way::Popup), Some(12), "the menu a row of it opens");
+}
+
+#[test]
 fn the_windows_menu_may_keep_the_release() {
     for way in WAYS {
         let Some(mut desk) = Desk::new(POINTER) else { return };
@@ -447,6 +490,32 @@ fn a_popup_waits_for_its_own_pictures_only() {
 
     assert!(desk.target.destroy_popup(menu));
     assert_eq!(desk.shows(answer), [], "it is gone");
+}
+
+#[test]
+fn a_popup_hears_the_wheel() {
+    let Some(mut desk) = Desk::new(POINTER) else { return };
+    let popup = desk.opens_popup();
+    let (surface, pointer) = (desk.popup_surface(popup), desk.pointer.unwrap());
+    desk.mouse(0, &[5, surface, 5 << 8, 5 << 8]);
+    desk.target.take_popup_events();
+
+    // One notch down, then two fingers on a touchpad.
+    for (source, down) in [(0, 15), (1, 4)] {
+        desk.hears(pointer, 6, &[source]);
+        desk.mouse(4, &[0, 0, down << 8]);
+    }
+    let wheel = |event| match event {
+        PopupEvent::PointerWheel { id, delta, phase } => (id, delta, phase),
+        event => panic!("{event:?}"),
+    };
+    let heard: Vec<_> = desk.target.take_popup_events().into_iter().map(wheel).collect();
+    let by_pixels = MouseScrollDelta::PixelDelta((0., -4.).into());
+    assert_eq!(heard, [
+        (popup, MouseScrollDelta::LineDelta(0., -1.), TouchPhase::Moved),
+        (popup, by_pixels, TouchPhase::Started),
+    ]);
+    assert!(window_told(&desk).is_empty());
 }
 
 /// What the popups are told of fingers: the popup, the finger, its phase and where it is.
@@ -497,6 +566,70 @@ fn fingers_on_the_window_and_on_a_popup_end_together() {
     desk.fingers_cancelled();
     assert_eq!(window_told(&desk), [(0, Started, at), (0, Cancelled, at)]);
     assert_eq!(told(&desk), [(popup, 1, Started, at), (popup, 1, Cancelled, at)]);
+}
+
+#[test]
+fn a_drag_takes_its_finger_from_the_app() {
+    use TouchPhase::{Cancelled, Moved, Started};
+    let Some(mut desk) = Desk::new(TOUCH) else { return };
+    let popup = desk.opens_popup();
+    let surface = desk.popup_surface(popup);
+    let after_a_drag = |desk: &mut Desk| {
+        assert!(desk.asks(Way::Drag).is_some());
+        desk.finger_moves(0, 40, 300);
+        desk.target.state.borrow_mut().let_go_of_taken_fingers();
+        desk.finger_moves(0, 50, 300);
+        desk.finger_up(0, 20);
+    };
+    let (at, moved) = ((5., 5.), (40., 300.));
+
+    desk.finger_down(0, 7);
+    after_a_drag(&mut desk);
+    assert_eq!(window_told(&desk), [(0, Started, at), (0, Moved, moved), (0, Cancelled, moved)]);
+    desk.finger_down_on(surface, 0, 9);
+    after_a_drag(&mut desk);
+    let on_popup = [(Started, at), (Moved, moved), (Cancelled, moved)];
+    assert_eq!(told(&desk), on_popup.map(|(phase, at)| (popup, 0, phase, at)));
+
+    desk.finger_down(0, 21);
+    desk.target.state.borrow_mut().let_go_of_taken_fingers();
+    desk.finger_up(0, 22);
+    assert_eq!(window_told(&desk), [(0, Started, at), (0, TouchPhase::Ended, at)]);
+}
+
+#[test]
+fn a_drag_of_the_mouse_leaves_a_finger_alone() {
+    let Some(mut desk) = Desk::new(POINTER | TOUCH) else { return };
+    desk.finger_down(0, 3);
+    desk.mouse_enters(5);
+    desk.button(LEFT, true, 7);
+    assert_eq!(desk.asks(Way::Drag), Some(7));
+    desk.target.state.borrow_mut().let_go_of_taken_fingers();
+    let is_cancelled = |event| {
+        matches!(event, Event::WindowEvent { event: WindowEvent::Touch(touch), .. }
+            if touch.phase == TouchPhase::Cancelled)
+    };
+    assert!(!desk.target.state.borrow_mut().events_sink.drain().any(is_cancelled));
+}
+
+#[test]
+fn a_popup_waits_for_no_picture_that_failed() {
+    let Some(mut desk) = Desk::new(TOUCH) else { return };
+    let popup = desk.opens_popup();
+    let frames = desk.target.popup_frames(popup).unwrap();
+    let first = desk.presents(popup);
+    let second = desk.presents(popup);
+    frames.present_failed();
+    assert!(frames.must_wait(), "the first is still to be shown");
+    assert_eq!(desk.shows(first), [popup]);
+    assert!(!frames.must_wait());
+
+    // The callback of the one that failed comes with the next that is presented.
+    let third = desk.presents(popup);
+    assert!(frames.must_wait());
+    assert_eq!(desk.shows(second), [popup]);
+    assert_eq!(desk.shows(third), []);
+    assert!(!frames.must_wait());
 }
 
 #[test]

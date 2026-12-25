@@ -127,6 +127,31 @@ impl TouchHandler for WinitState {
 }
 
 impl WinitState {
+    /// Tells of the fingers that a drag took as cancelled. Whatever the compositor still says of
+    /// them, such as where the drag is, is not for the widgets under them.
+    pub fn let_go_of_taken_fingers(&mut self) {
+        let windows = self.windows.get_mut().iter();
+        let taken: Vec<_> = windows
+            .filter(|(_, window)| window.lock().unwrap().take_fingers_taken())
+            .map(|(id, _)| *id)
+            .collect();
+        if taken.is_empty() {
+            return;
+        }
+
+        let mut points = Vec::new();
+        for seat in self.seats.values_mut() {
+            seat.touch_map.retain(|id, point| {
+                let is_taken = taken.contains(&point.window);
+                points.extend(is_taken.then_some((*id, *point)));
+                !is_taken
+            });
+        }
+        for (id, point) in points {
+            self.tell_touch(id, &point, TouchPhase::Cancelled);
+        }
+    }
+
     /// Tells the window or the popup that `point` is on what became of it.
     fn tell_touch(&mut self, id: i32, point: &TouchPoint, phase: TouchPhase) {
         let Some(window) = self.windows.get_mut().get(&point.window) else { return };

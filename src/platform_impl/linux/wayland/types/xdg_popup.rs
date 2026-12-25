@@ -14,7 +14,7 @@ use sctk::shell::xdg::{XdgPositioner, XdgShell};
 use wayland_protocols::xdg::shell::client::xdg_positioner;
 
 use crate::dpi::LogicalSize;
-use crate::event::{TouchPhase, WindowEvent};
+use crate::event::{MouseScrollDelta, TouchPhase, WindowEvent};
 use crate::platform_impl::wayland::state::WinitState;
 use crate::platform_impl::wayland::types::background_effect::BackgroundEffect;
 use crate::platform_impl::wayland::types::cosmic_corner_radius::CornerRadiusController;
@@ -231,6 +231,13 @@ impl PopupFrames {
     pub fn pre_present_notify(&self) {
         self.unshown.lock().unwrap().frames += 1;
         self.surface.frame(&self.queue_handle, self.surface.clone());
+    }
+
+    /// Takes the last [`pre_present_notify`](Self::pre_present_notify) back: presenting failed, so
+    /// the compositor has nothing to show for it.
+    pub fn present_failed(&self) {
+        let mut unshown = self.unshown.lock().unwrap();
+        unshown.frames = unshown.frames.saturating_sub(1);
     }
 
     /// Whether what was presented is still to be shown. [`PopupEvent::Shown`] comes once it was.
@@ -615,6 +622,9 @@ pub enum PopupEvent {
     PointerMotion { id: PopupId, x: f64, y: f64 },
     /// Pointer button pressed/released on the popup surface.
     PointerButton { id: PopupId, button: u32, pressed: bool },
+    /// The mouse wheel or a touchpad scrolled over the popup surface, as in
+    /// [`WindowEvent::MouseWheel`], but with a `PixelDelta` in logical pixels.
+    PointerWheel { id: PopupId, delta: MouseScrollDelta, phase: TouchPhase },
     /// A finger that went down on the popup surface. `x` and `y` are from the surface's origin,
     /// in logical pixels, also where the finger has left it.
     Touch { id: PopupId, finger: u64, phase: TouchPhase, x: f64, y: f64 },
