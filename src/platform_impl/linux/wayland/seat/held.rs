@@ -30,6 +30,12 @@ impl<T: PartialEq> Held<T> {
         self.0.clear();
     }
 
+    /// What is held stays so until its release, but none of it has a say any more: the
+    /// compositor gave its press to something else, such as a popup.
+    pub fn spend(&mut self) {
+        self.0.iter_mut().for_each(|(_, serial)| *serial = None);
+    }
+
     /// The serial of the press to ask with.
     pub fn serial(&self) -> Option<u32> {
         self.0.iter().find_map(|(_, serial)| *serial)
@@ -89,6 +95,20 @@ mod tests {
         held.clear();
         held.press(2, 11);
         assert_eq!(held.serial(), Some(11));
+    }
+
+    #[test]
+    fn a_press_that_was_spent_has_no_say_while_it_lasts() {
+        let mut held = Held::default();
+        held.press(0, 7);
+        held.spend();
+        assert_eq!(held.serial(), None);
+        held.press(1, 9);
+        assert_eq!(held.serial(), None, "the compositor still goes by the first");
+        held.release(&0);
+        held.release(&1);
+        held.press(0, 12);
+        assert_eq!(held.serial(), Some(12));
     }
 
     #[test]

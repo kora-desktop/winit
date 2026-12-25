@@ -601,18 +601,22 @@ impl WindowState {
         !(configure.is_maximized() || configure.is_fullscreen() || configure.is_tiled())
     }
 
-    /// The buttons and the finger held on this window, each with the serial of its press.
-    fn held_presses(&self) -> Vec<(WlSeat, u32)> {
-        let finger = self.last_touch_down.as_ref().zip(self.fingers.serial());
-        let mut held: Vec<_> =
-            finger.map(|((seat, _), serial)| (seat.clone(), serial)).into_iter().collect();
+    /// The finger that is held on this window, with the serial of its press.
+    fn held_finger(&self) -> Option<(WlSeat, u32)> {
+        let (seat, _) = self.last_touch_down.as_ref()?;
+        Some((seat.clone(), self.fingers.serial()?))
+    }
+
+    /// The same for a button.
+    fn held_button(&self) -> Option<(WlSeat, u32)> {
+        let mut held = Vec::new();
         self.apply_on_pointer(|_, data| {
             held.extend(data.held_serial().map(|serial| (data.seat().clone(), serial)));
         });
-        held
+        newest(held)
     }
 
-    /// The press to ask the compositor with for a move, a resize, a menu or a popup.
+    /// The press to ask the compositor with for a move, a resize or a menu.
     pub fn press(&self) -> Option<(WlSeat, u32)> {
         let mut last: Vec<_> = self.last_touch_down.clone().into_iter().collect();
         self.apply_on_pointer(|_, data| {
@@ -622,7 +626,19 @@ impl WindowState {
                 last.push((data.seat().clone(), serial));
             }
         });
-        press_to_ask_with(self.held_presses(), last)
+        press_to_ask_with(self.held_finger().into_iter().chain(self.held_button()), last)
+    }
+
+    /// The press to ask with for a popup's grab. The compositor compares it with what holds the
+    /// pointer, so a button that is held goes before a finger.
+    pub fn popup_press(&self) -> Option<(WlSeat, u32)> {
+        self.held_button().or_else(|| self.press())
+    }
+
+    /// A popup has the pointer's grab now, with a press of this window. A drag that a finger
+    /// asked for with it would become the pointer's, and its lift would not end it.
+    pub fn popup_grabbed(&mut self) {
+        self.fingers.spend();
     }
 
     pub fn finger_down(&mut self, id: i32, seat: WlSeat, serial: u32) {
@@ -1190,9 +1206,12 @@ impl WindowState {
         Ok(())
     }
 
-    pub fn show_window_menu(&self, position: LogicalPosition<u32>) {
+    pub fn show_window_menu(&mut self, position: LogicalPosition<u32>) {
         if let Some((seat, serial)) = self.press() {
             self.window.show_window_menu(&seat, serial, position.into());
+            // The menu may keep the button's release to itself.
+            self.apply_on_pointer(|_, data| data.let_go());
+            self.fingers.spend();
         }
     }
 
@@ -1931,7 +1950,8 @@ impl WindowState {
             },
         };
 
-        let Some((_, serial)) = newest(self.held_presses()) else {
+        let held = self.held_finger().into_iter().chain(self.held_button());
+        let Some((_, serial)) = newest(held) else {
             tracing::warn!("no button or finger is held, cannot start drag");
             return (false, mime_types, data);
         };

@@ -867,14 +867,14 @@ impl ActiveEventLoop {
         let internal_parent_id = WindowId(u64::from(settings.parent_id));
 
         // Get the root window's xdg_surface (clone to release lock)
+        let parent_window = state.windows.borrow().get(&internal_parent_id)?.clone();
         let (root_xdg_surface, root_wl_surface, parent_scale_factor, press) = {
-            let parent_window = state.windows.borrow().get(&internal_parent_id)?.clone();
             let parent_guard = parent_window.lock().ok()?;
             (
                 parent_guard.window.xdg_surface().clone(),
                 parent_guard.window.wl_surface().clone(),
                 parent_guard.scale_factor(),
-                parent_guard.press(),
+                parent_guard.popup_press(),
             )
         };
 
@@ -981,6 +981,7 @@ impl ActiveEventLoop {
 
             if let Some((seat, serial)) = press.or_else(last_click) {
                 popup.xdg_popup().grab(&seat, serial);
+                parent_window.lock().unwrap().popup_grabbed();
                 grabbed = true;
             }
         }
