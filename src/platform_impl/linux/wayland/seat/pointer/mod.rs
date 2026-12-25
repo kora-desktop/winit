@@ -129,7 +129,13 @@ impl PointerHandler for WinitState {
                             pressed: matches!(kind, PointerEventKind::Press { .. }),
                         });
                     },
-                    _ => {},
+                    PointerEventKind::Axis { horizontal, vertical, source, .. } => {
+                        self.popup_events.push(PE::PointerWheel {
+                            id: popup_id,
+                            delta: scroll_delta(&horizontal, &vertical, source, 1.),
+                            phase: scroll_phase,
+                        });
+                    },
                 }
                 self.dispatched_events = true;
                 continue;

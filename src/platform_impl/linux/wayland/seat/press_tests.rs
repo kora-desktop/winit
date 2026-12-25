@@ -11,7 +11,7 @@ use sctk::reexports::client::{ConnectError, Connection, Proxy};
 use sctk::shell::xdg::window::WindowDecorations;
 
 use crate::dpi::{LogicalPosition, LogicalSize};
-use crate::event::{Event, TouchPhase, WindowEvent};
+use crate::event::{Event, MouseScrollDelta, TouchPhase, WindowEvent};
 use crate::event_loop::ControlFlow;
 use crate::platform_impl::wayland::event_loop::ActiveEventLoop;
 use crate::platform_impl::wayland::make_wid;
@@ -449,6 +449,32 @@ fn a_popup_waits_for_its_own_pictures_only() {
     assert_eq!(desk.shows(answer), [], "it is gone");
 }
 
+#[test]
+fn a_popup_hears_the_wheel() {
+    let Some(mut desk) = Desk::new(POINTER) else { return };
+    let popup = desk.opens_popup();
+    let (surface, pointer) = (desk.popup_surface(popup), desk.pointer.unwrap());
+    desk.mouse(0, &[5, surface, 5 << 8, 5 << 8]);
+    desk.target.take_popup_events();
+
+    // One notch down, then two fingers on a touchpad.
+    for (source, down) in [(0, 15), (1, 4)] {
+        desk.hears(pointer, 6, &[source]);
+        desk.mouse(4, &[0, 0, down << 8]);
+    }
+    let wheel = |event| match event {
+        PopupEvent::PointerWheel { id, delta, phase } => (id, delta, phase),
+        event => panic!("{event:?}"),
+    };
+    let heard: Vec<_> = desk.target.take_popup_events().into_iter().map(wheel).collect();
+    let by_pixels = MouseScrollDelta::PixelDelta((0., -4.).into());
+    assert_eq!(heard, [
+        (popup, MouseScrollDelta::LineDelta(0., -1.), TouchPhase::Moved),
+        (popup, by_pixels, TouchPhase::Started),
+    ]);
+    assert!(window_told(&desk).is_empty());
+}
+
 /// What the popups are told of fingers: the popup, the finger, its phase and where it is.
 fn told(desk: &Desk) -> Vec<(PopupId, u64, TouchPhase, (f64, f64))> {
     let touch = |event| match event {
@@ -497,6 +523,70 @@ fn fingers_on_the_window_and_on_a_popup_end_together() {
     desk.fingers_cancelled();
     assert_eq!(window_told(&desk), [(0, Started, at), (0, Cancelled, at)]);
     assert_eq!(told(&desk), [(popup, 1, Started, at), (popup, 1, Cancelled, at)]);
+}
+
+#[test]
+fn a_drag_takes_its_finger_from_the_app() {
+    use TouchPhase::{Cancelled, Moved, Started};
+    let Some(mut desk) = Desk::new(TOUCH) else { return };
+    let popup = desk.opens_popup();
+    let surface = desk.popup_surface(popup);
+    let after_a_drag = |desk: &mut Desk| {
+        assert!(desk.asks(Way::Drag).is_some());
+        desk.finger_moves(0, 40, 300);
+        desk.target.state.borrow_mut().let_go_of_taken_fingers();
+        desk.finger_moves(0, 50, 300);
+        desk.finger_up(0, 20);
+    };
+    let (at, moved) = ((5., 5.), (40., 300.));
+
+    desk.finger_down(0, 7);
+    after_a_drag(&mut desk);
+    assert_eq!(window_told(&desk), [(0, Started, at), (0, Moved, moved), (0, Cancelled, moved)]);
+    desk.finger_down_on(surface, 0, 9);
+    after_a_drag(&mut desk);
+    let on_popup = [(Started, at), (Moved, moved), (Cancelled, moved)];
+    assert_eq!(told(&desk), on_popup.map(|(phase, at)| (popup, 0, phase, at)));
+
+    desk.finger_down(0, 21);
+    desk.target.state.borrow_mut().let_go_of_taken_fingers();
+    desk.finger_up(0, 22);
+    assert_eq!(window_told(&desk), [(0, Started, at), (0, TouchPhase::Ended, at)]);
+}
+
+#[test]
+fn a_drag_of_the_mouse_leaves_a_finger_alone() {
+    let Some(mut desk) = Desk::new(POINTER | TOUCH) else { return };
+    desk.finger_down(0, 3);
+    desk.mouse_enters(5);
+    desk.button(LEFT, true, 7);
+    assert_eq!(desk.asks(Way::Drag), Some(7));
+    desk.target.state.borrow_mut().let_go_of_taken_fingers();
+    let is_cancelled = |event| {
+        matches!(event, Event::WindowEvent { event: WindowEvent::Touch(touch), .. }
+            if touch.phase == TouchPhase::Cancelled)
+    };
+    assert!(!desk.target.state.borrow_mut().events_sink.drain().any(is_cancelled));
+}
+
+#[test]
+fn a_popup_waits_for_no_picture_that_failed() {
+    let Some(mut desk) = Desk::new(0) else { return };
+    let popup = desk.opens_popup();
+    let frames = desk.target.popup_frames(popup).unwrap();
+    let first = desk.presents(popup);
+    let second = desk.presents(popup);
+    frames.present_failed();
+    assert!(frames.must_wait(), "the first is still to be shown");
+    assert_eq!(desk.shows(first), [popup]);
+    assert!(!frames.must_wait());
+
+    // The callback of the one that failed comes with the next that is presented.
+    let third = desk.presents(popup);
+    assert!(frames.must_wait());
+    assert_eq!(desk.shows(second), [popup]);
+    assert_eq!(desk.shows(third), []);
+    assert!(!frames.must_wait());
 }
 
 #[test]

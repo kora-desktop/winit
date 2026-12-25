@@ -541,6 +541,7 @@ impl<T: 'static> EventLoop<T> {
 
         // Drain resolved special-key gestures and dispatch them per window.
         self.with_state(|state| {
+            state.let_go_of_taken_fingers();
             for (&window_id, window) in state.windows.get_mut().iter_mut() {
                 let mut window = window.lock().unwrap();
                 for event in window.take_special_action_events() {
