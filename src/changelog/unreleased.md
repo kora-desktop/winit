@@ -72,6 +72,9 @@ changelog entry.
   methods the text around the caret (`set_surrounding_text`), never for a password field.
 - On Wayland, add `PopupSettings::blur_style`, which sets a popup blur's radius, saturation,
   frosted tint and border (`org_kde_kwin_blur` versions 2 and 3).
+- On Wayland, add `ActiveEventLoopExtWayland::popup_frames` and `PopupEvent::Shown`, which say when
+  the compositor showed a popup's last picture: presenting before that waits for it, for good when
+  nothing shows the popup any more.
 - On Wayland, add `PopupEvent::Touch`, a finger on a popup: only a mouse reached one before.
 - On iOS, attach new windows to the connected scene, so an app that adopts the UIScene
   lifecycle (which iOS 27 requires) shows its window.

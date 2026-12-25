@@ -562,6 +562,15 @@ impl CompositorHandler for WinitState {
     }
 
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, surface: &WlSurface, _: u32) {
+        let popup = self.popups.iter().find(|(_, popup)| popup.popup.wl_surface() == surface);
+        if let Some((&id, popup)) = popup {
+            if popup.unshown.lock().unwrap().shown() {
+                self.popup_events.push(PopupEvent::Shown { id });
+                self.dispatched_events = true;
+            }
+            return;
+        }
+
         let window_id = super::make_wid(surface);
         let window = match self.windows.get_mut().get(&window_id) {
             Some(window) => window,

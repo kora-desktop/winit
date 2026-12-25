@@ -26,7 +26,7 @@ pub use crate::window::Theme;
 // Re-export popup types for the public API
 #[cfg(wayland_platform)]
 pub use crate::platform_impl::wayland::types::xdg_popup::{
-    PopupAnchor, PopupBlurStyle, PopupEvent, PopupGravity, PopupId, PopupSettings,
+    PopupAnchor, PopupBlurStyle, PopupEvent, PopupFrames, PopupGravity, PopupId, PopupSettings,
 };
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to Wayland.
@@ -87,6 +87,14 @@ pub trait ActiveEventLoopExtWayland {
     /// Returns (surface_ptr, display_ptr) for creating a wgpu surface.
     #[cfg(wayland_platform)]
     fn popup_raw_handles(&self, popup_id: PopupId) -> Option<(NonNull<c_void>, NonNull<c_void>)>;
+
+    /// Tells when to present to a popup.
+    ///
+    /// Presenting before the compositor showed the popup's last picture waits for that, for good
+    /// when nothing shows the popup any more. Ask it before each picture, but draw one of a new
+    /// size at once.
+    #[cfg(wayland_platform)]
+    fn popup_frames(&self, popup_id: PopupId) -> Option<PopupFrames>;
 
     /// Resize a popup surface.
     ///
@@ -161,6 +169,15 @@ impl ActiveEventLoopExtWayland for ActiveEventLoop {
     fn popup_raw_handles(&self, popup_id: PopupId) -> Option<(NonNull<c_void>, NonNull<c_void>)> {
         match &self.p {
             crate::platform_impl::ActiveEventLoop::Wayland(w) => w.popup_raw_handles(popup_id),
+            #[cfg(x11_platform)]
+            _ => None,
+        }
+    }
+
+    #[cfg(wayland_platform)]
+    fn popup_frames(&self, popup_id: PopupId) -> Option<PopupFrames> {
+        match &self.p {
+            crate::platform_impl::ActiveEventLoop::Wayland(w) => w.popup_frames(popup_id),
             #[cfg(x11_platform)]
             _ => None,
         }

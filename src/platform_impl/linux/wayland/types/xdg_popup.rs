@@ -3,8 +3,11 @@
 //! This module provides xdg_popup support for context menus and other
 //! transient surfaces that can extend outside their parent window bounds.
 
+use std::sync::{Arc, Mutex};
+
 use sctk::compositor::{CompositorState, Region};
-use sctk::reexports::client::Proxy;
+use sctk::reexports::client::protocol::wl_surface::WlSurface;
+use sctk::reexports::client::{Proxy, QueueHandle};
 use sctk::reexports::protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use sctk::shell::xdg::popup::Popup;
 use sctk::shell::xdg::{XdgPositioner, XdgShell};
@@ -12,6 +15,7 @@ use wayland_protocols::xdg::shell::client::xdg_positioner;
 
 use crate::dpi::LogicalSize;
 use crate::event::{TouchPhase, WindowEvent};
+use crate::platform_impl::wayland::state::WinitState;
 use crate::platform_impl::wayland::types::background_effect::BackgroundEffect;
 use crate::platform_impl::wayland::types::cosmic_corner_radius::CornerRadiusController;
 use crate::platform_impl::wayland::types::cosmic_tooltip::TooltipHandle;
@@ -210,6 +214,49 @@ impl Default for PopupSettings {
     }
 }
 
+/// Whether the compositor has shown what was presented to a popup.
+///
+/// Presenting in step with the display waits for that, and a popup that is covered or was
+/// dismissed is not shown: without asking here first, the app would wait for good.
+#[derive(Debug, Clone)]
+pub struct PopupFrames {
+    pub(crate) surface: WlSurface,
+    pub(crate) queue_handle: QueueHandle<WinitState>,
+    pub(crate) unshown: Arc<Mutex<Unshown>>,
+}
+
+impl PopupFrames {
+    /// Asks the compositor to say when it shows what is presented next. Call it right before
+    /// presenting, like [`Window::pre_present_notify`](crate::window::Window::pre_present_notify).
+    pub fn pre_present_notify(&self) {
+        self.unshown.lock().unwrap().frames += 1;
+        self.surface.frame(&self.queue_handle, self.surface.clone());
+    }
+
+    /// Whether what was presented is still to be shown. [`PopupEvent::Shown`] comes once it was.
+    pub fn must_wait(&self) -> bool {
+        let mut unshown = self.unshown.lock().unwrap();
+        unshown.waited_for = unshown.frames > 0;
+        unshown.waited_for
+    }
+}
+
+/// What was presented to a popup and not shown yet.
+#[derive(Debug, Default)]
+pub struct Unshown {
+    frames: u32,
+    /// Whether the app wants to present more.
+    waited_for: bool,
+}
+
+impl Unshown {
+    /// The compositor showed one more. Returns whether the app waited for it.
+    pub fn shown(&mut self) -> bool {
+        self.frames = self.frames.saturating_sub(1);
+        self.frames == 0 && std::mem::take(&mut self.waited_for)
+    }
+}
+
 /// State for a popup surface.
 pub struct PopupState {
     /// The sctk popup instance.
@@ -248,6 +295,8 @@ pub struct PopupState {
     pub placement: PopupPlacement,
     /// The last `xdg_popup.reposition` token sent.
     pub repositions: u32,
+    /// Shared with the popup's [`PopupFrames`].
+    pub unshown: Arc<Mutex<Unshown>>,
 }
 
 /// Space around a popup's card on its surface, in logical pixels.
@@ -368,6 +417,7 @@ impl PopupState {
             padding: None,
             placement: PopupPlacement::default(),
             repositions: 0,
+            unshown: Arc::default(),
         }
     }
 
@@ -554,6 +604,9 @@ pub enum PopupEvent {
     /// Popup was dismissed (closed by compositor or user clicking outside), or
     /// destroyed because a popup it was parented to was.
     Done { id: PopupId },
+    /// The compositor showed what was presented to the popup, after [`PopupFrames::must_wait`]
+    /// said that it had not.
+    Shown { id: PopupId },
     /// Pointer entered the popup surface.
     PointerEnter { id: PopupId, x: f64, y: f64 },
     /// Pointer left the popup surface.

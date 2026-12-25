@@ -1,4 +1,4 @@
-//! Presses as a compositor sends them, and the requests it gets for them.
+//! Presses and answers as a compositor sends them, and the requests it gets for them.
 
 use std::cell::{Cell, RefCell};
 use std::io::{ErrorKind, Read, Write};
@@ -206,6 +206,25 @@ impl Desk {
         self.target.create_popup(settings).unwrap()
     }
 
+    /// Presents to `popup`: what the compositor answers with once it shows that.
+    fn presents(&mut self, popup: PopupId) -> u32 {
+        self.requests();
+        self.target.popup_frames(popup).unwrap().pre_present_notify();
+        let surface = self.popup_surface(popup);
+        let frame = |asked: &(u32, u32, Vec<u32>)| (asked.0, asked.1) == (surface, 3);
+        self.requests().into_iter().find(frame).unwrap().2[0]
+    }
+
+    /// Shows what `answer` was asked for: the popups that hear of it.
+    fn shows(&mut self, answer: u32) -> Vec<PopupId> {
+        self.hears(answer, 0, &[0]);
+        let shown = |event| match event {
+            PopupEvent::Shown { id } => id,
+            event => panic!("{event:?}"),
+        };
+        self.target.take_popup_events().into_iter().map(shown).collect()
+    }
+
     fn popup_surface(&self, popup: PopupId) -> u32 {
         self.target.state.borrow().popups[&popup].popup.wl_surface().id().protocol_id()
     }
@@ -394,6 +413,40 @@ fn the_windows_menu_may_keep_the_release() {
         desk.button(LEFT, true, 10);
         assert_eq!(desk.asks(way), Some(10), "{way:?}");
     }
+}
+
+#[test]
+fn a_popups_next_picture_waits_until_the_last_was_shown() {
+    let Some(mut desk) = Desk::new(TOUCH) else { return };
+    let popup = desk.opens_popup();
+    let frames = desk.target.popup_frames(popup).unwrap();
+    assert!(!frames.must_wait(), "the first waits for nothing");
+
+    let answer = desk.presents(popup);
+    assert_eq!(desk.shows(answer), [], "nobody waited");
+    assert!(!frames.must_wait());
+
+    let answer = desk.presents(popup);
+    assert!(frames.must_wait());
+    let of_new_size = desk.presents(popup);
+    assert_eq!(desk.shows(answer), []);
+    assert!(frames.must_wait(), "for the one of the new size");
+    assert_eq!(desk.shows(of_new_size), [popup]);
+    assert!(!frames.must_wait());
+}
+
+#[test]
+fn a_popup_waits_for_its_own_pictures_only() {
+    let Some(mut desk) = Desk::new(TOUCH) else { return };
+    let (menu, submenu) = (desk.opens_popup(), desk.opens_popup());
+    let (answer, of_submenu) = (desk.presents(menu), desk.presents(submenu));
+    let waits = |desk: &Desk, popup| desk.target.popup_frames(popup).unwrap().must_wait();
+    assert!(waits(&desk, menu) && waits(&desk, submenu));
+    assert_eq!(desk.shows(of_submenu), [submenu]);
+    assert!(waits(&desk, menu) && !waits(&desk, submenu));
+
+    assert!(desk.target.destroy_popup(menu));
+    assert_eq!(desk.shows(answer), [], "it is gone");
 }
 
 /// What the popups are told of fingers: the popup, the finger, its phase and where it is.
