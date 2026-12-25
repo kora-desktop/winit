@@ -28,7 +28,7 @@ mod pointer;
 mod text_input;
 mod touch;
 
-pub use held::{newest, Held};
+pub use held::{newest, press_to_ask_with, Held};
 pub use keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState;
 pub use pointer::relative_pointer::RelativePointerState;
 pub use pointer::{PointerConstraintsState, WinitPointerData, WinitPointerDataExt};

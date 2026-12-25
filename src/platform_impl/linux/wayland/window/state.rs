@@ -66,8 +66,8 @@ use crate::platform_impl::{PlatformCustomCursor, WindowId};
 use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
 
 use crate::platform_impl::wayland::seat::{
-    newest, Held, PointerConstraintsState, SurroundingChange, SurroundingText, WinitPointerData,
-    WinitPointerDataExt, ZwpTextInputV3Ext,
+    newest, press_to_ask_with, Held, PointerConstraintsState, SurroundingChange, SurroundingText,
+    WinitPointerData, WinitPointerDataExt, ZwpTextInputV3Ext,
 };
 use crate::platform_impl::wayland::state::{WindowCompositorUpdate, WinitState};
 
@@ -255,12 +255,6 @@ pub struct WindowState {
     has_pending_move: Option<u32>,
 
     /// Seat + serial of the most recent `wl_touch.down` on this surface.
-    ///
-    /// `xdg_toplevel.move`/`resize` require the serial of an input event with
-    /// an active implicit grab. A touchscreen produces no pointer button serial,
-    /// so an interactive move/resize started from a touch gesture must use the
-    /// touch-down serial instead — otherwise the request is ignored and the
-    /// window never moves.
     last_touch_down: Option<(WlSeat, u32)>,
 
     /// The fingers that are down on this window.
@@ -607,15 +601,32 @@ impl WindowState {
         !(configure.is_maximized() || configure.is_fullscreen() || configure.is_tiled())
     }
 
-    /// Start interacting drag resize.
-    /// Record the seat and serial of the latest `wl_touch.down` on this surface
-    /// so a touch-initiated interactive move/resize can pass a valid grab serial
-    /// to the compositor (see [`Self::last_touch_down`]).
-    pub fn set_last_touch_down(&mut self, seat: WlSeat, serial: u32) {
-        self.last_touch_down = Some((seat, serial));
+    /// The buttons and the finger held on this window, each with the serial of its press.
+    fn held_presses(&self) -> Vec<(WlSeat, u32)> {
+        let finger = self.last_touch_down.as_ref().zip(self.fingers.serial());
+        let mut held: Vec<_> =
+            finger.map(|((seat, _), serial)| (seat.clone(), serial)).into_iter().collect();
+        self.apply_on_pointer(|_, data| {
+            held.extend(data.held_serial().map(|serial| (data.seat().clone(), serial)));
+        });
+        held
     }
 
-    pub fn finger_down(&mut self, id: i32, serial: u32) {
+    /// The press to ask the compositor with for a move, a resize, a menu or a popup.
+    pub fn press(&self) -> Option<(WlSeat, u32)> {
+        let mut last: Vec<_> = self.last_touch_down.clone().into_iter().collect();
+        self.apply_on_pointer(|_, data| {
+            let serial = data.latest_button_serial();
+            // None yet.
+            if serial != 0 {
+                last.push((data.seat().clone(), serial));
+            }
+        });
+        press_to_ask_with(self.held_presses(), last)
+    }
+
+    pub fn finger_down(&mut self, id: i32, seat: WlSeat, serial: u32) {
+        self.last_touch_down = Some((seat, serial));
         self.fingers.press(id, serial);
     }
 
@@ -623,25 +634,13 @@ impl WindowState {
         self.fingers.release(&id);
     }
 
+    /// Start interacting drag resize.
     pub fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
         // A pip is sized by the compositor.
         let Some(xdg_toplevel) = self.window.xdg_toplevel() else { return Ok(()) };
 
-        // Prefer a pointer button serial; on a touchscreen there is none, so
-        // fall back to the latest touch-down serial.
-        let mut resized = false;
-        self.apply_on_pointer(|_, data| {
-            let serial = data.latest_button_serial();
-            if serial != 0 {
-                let seat = data.seat();
-                xdg_toplevel.resize(seat, serial, direction.into());
-                resized = true;
-            }
-        });
-        if !resized {
-            if let Some((seat, serial)) = &self.last_touch_down {
-                xdg_toplevel.resize(seat, *serial, direction.into());
-            }
+        if let Some((seat, serial)) = self.press() {
+            xdg_toplevel.resize(&seat, serial, direction.into());
         }
 
         Ok(())
@@ -649,22 +648,8 @@ impl WindowState {
 
     /// Start the window drag.
     pub fn drag_window(&self) -> Result<(), ExternalError> {
-        let window = &self.window;
-        // Prefer a pointer button serial; on a touchscreen there is none, so
-        // fall back to the latest touch-down serial.
-        let mut moved = false;
-        self.apply_on_pointer(|_, data| {
-            let serial = data.latest_button_serial();
-            if serial != 0 {
-                let seat = data.seat();
-                window.move_(seat, serial);
-                moved = true;
-            }
-        });
-        if !moved {
-            if let Some((seat, serial)) = &self.last_touch_down {
-                window.move_(seat, *serial);
-            }
+        if let Some((seat, serial)) = self.press() {
+            self.window.move_(&seat, serial);
         }
 
         Ok(())
@@ -1206,12 +1191,9 @@ impl WindowState {
     }
 
     pub fn show_window_menu(&self, position: LogicalPosition<u32>) {
-        // TODO(kchibisov) handle touch serials.
-        self.apply_on_pointer(|_, data| {
-            let serial = data.latest_button_serial();
-            let seat = data.seat();
-            self.window.show_window_menu(seat, serial, position.into());
-        });
+        if let Some((seat, serial)) = self.press() {
+            self.window.show_window_menu(&seat, serial, position.into());
+        }
     }
 
     /// Set the position of the cursor.
@@ -1949,14 +1931,12 @@ impl WindowState {
             },
         };
 
-        let pointers: Vec<_> = self.pointers.iter().filter_map(|p| p.upgrade()).collect();
-        let buttons = pointers.iter().filter_map(|p| p.pointer().winit_data().held_serial());
-        let Some(serial) = newest(buttons.chain(self.fingers.serial())) else {
+        let Some((_, serial)) = newest(self.held_presses()) else {
             tracing::warn!("no button or finger is held, cannot start drag");
             return (false, mime_types, data);
         };
         // The compositor keeps it from here on, and does not say when it is let go of.
-        pointers.iter().for_each(|p| p.pointer().winit_data().let_go());
+        self.apply_on_pointer(|_, data| data.let_go());
         self.fingers.clear();
 
         // Create the data source with pre-serialized payload as user_data.

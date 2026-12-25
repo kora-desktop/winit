@@ -99,6 +99,9 @@ changelog entry.
 - On Wayland, `WindowExtWayland::start_drag` works for a finger too, also without a mouse, and returns
   `false` when no button or finger is held on the window: a compositor refuses such a drag without a
   word, and the app waited for its end.
+- On Wayland, a finger moves and resizes a window that a mouse was used on before, and opens its menu
+  and a popup that grabs, also without a mouse. Each asks with the press that is held, and with the
+  last one when none is.
 - On iOS, update the safe area when the screen turns, in an app that adopts the UIScene lifecycle.
 - On Wayland, a scroll of a pointing stick is `TouchPhase::Moved` throughout, as a wheel's is, and
   a touchpad's that follows a wheel's begins with `TouchPhase::Started`.
