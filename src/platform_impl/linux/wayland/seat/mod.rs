@@ -25,6 +25,8 @@ mod held;
 mod keyboard;
 mod keyboard_shortcuts_inhibit;
 mod pointer;
+#[cfg(test)]
+mod press_tests;
 mod text_input;
 mod touch;
 
