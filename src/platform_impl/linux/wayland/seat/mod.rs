@@ -21,12 +21,16 @@ use crate::event::WindowEvent;
 use crate::keyboard::ModifiersState;
 use crate::platform_impl::wayland::state::WinitState;
 
+mod held;
 mod keyboard;
 mod keyboard_shortcuts_inhibit;
 mod pointer;
+#[cfg(test)]
+mod press_tests;
 mod text_input;
 mod touch;
 
+pub use held::{newest, press_to_ask_with, Held};
 pub use keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState;
 pub use pointer::relative_pointer::RelativePointerState;
 pub use pointer::{PointerConstraintsState, WinitPointerData, WinitPointerDataExt};
@@ -135,18 +139,20 @@ impl SeatHandler for WinitState {
                 self.pointer_surfaces.insert(surface_id, themed_pointer.clone());
 
                 seat_state.pointer = Some(themed_pointer);
-
-                // Create a wl_data_device for DnD on this seat, once: a second one would
-                // deliver every drag twice.
-                if seat_state.data_device.is_none() {
-                    if let Some(dnd_manager) = self.dnd_manager.as_ref() {
-                        let data_device = dnd_manager.get_data_device(&seat, queue_handle);
-                        self.dnd_data_devices.push(data_device.clone());
-                        seat_state.data_device = Some(data_device);
-                    }
-                }
             },
             _ => (),
+        }
+
+        // Create a wl_data_device for DnD on this seat, once: a second one would
+        // deliver every drag twice.
+        if matches!(capability, SeatCapability::Pointer | SeatCapability::Touch)
+            && seat_state.data_device.is_none()
+        {
+            if let Some(dnd_manager) = self.dnd_manager.as_ref() {
+                let data_device = dnd_manager.get_data_device(&seat, queue_handle);
+                self.dnd_data_devices.push(data_device.clone());
+                seat_state.data_device = Some(data_device);
+            }
         }
 
         if let Some(text_input_state) =

@@ -1,0 +1,511 @@
+//! Presses and answers as a compositor sends them, and the requests it gets for them.
+
+use std::cell::{Cell, RefCell};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use sctk::reexports::calloop_wayland_source::WaylandSource;
+use sctk::reexports::client::globals::registry_queue_init;
+use sctk::reexports::client::{ConnectError, Connection, Proxy};
+use sctk::shell::xdg::window::WindowDecorations;
+
+use crate::dpi::{LogicalPosition, LogicalSize};
+use crate::event::{Event, TouchPhase, WindowEvent};
+use crate::event_loop::ControlFlow;
+use crate::platform_impl::wayland::event_loop::ActiveEventLoop;
+use crate::platform_impl::wayland::make_wid;
+use crate::platform_impl::wayland::state::WinitState;
+use crate::platform_impl::wayland::types::xdg_popup::{PopupEvent, PopupId, PopupSettings};
+use crate::platform_impl::wayland::window::{ShellWindow, WindowState};
+use crate::window::{ResizeDirection, WindowId};
+
+const GLOBALS: [(&str, u32); 6] = [
+    ("wl_compositor", 4),
+    ("wl_shm", 1),
+    ("wl_seat", 5),
+    ("wl_data_device_manager", 3),
+    ("xdg_wm_base", 3),
+    // Without it the cursor's pictures are read from the disk.
+    ("wp_cursor_shape_manager_v1", 1),
+];
+// The first objects of a client that asks for the globals.
+const REGISTRY: u32 = 2;
+const SYNC: u32 = 3;
+
+const POINTER: u32 = 1;
+const TOUCH: u32 = 4;
+const LEFT: u32 = 0x110;
+const RIGHT: u32 = 0x111;
+
+/// What a press can lead to that the compositor wants its serial for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Way {
+    Move,
+    Resize,
+    Menu,
+    Popup,
+    Drag,
+}
+
+const WAYS: [Way; 5] = [Way::Move, Way::Resize, Way::Menu, Way::Popup, Way::Drag];
+
+/// A window and the compositor's end of its connection.
+struct Desk {
+    target: ActiveEventLoop,
+    window: Arc<Mutex<WindowState>>,
+    surface: u32,
+    toplevel: u32,
+    pointer: Option<u32>,
+    touch: Option<u32>,
+    device: u32,
+    server: UnixStream,
+}
+
+fn send(server: &mut UnixStream, object: u32, opcode: u32, arguments: &[u32]) {
+    let size = 8 + 4 * arguments.len() as u32;
+    let words = [object, (size << 16) | opcode];
+    let bytes = words.iter().chain(arguments).flat_map(|word| word.to_ne_bytes());
+    server.write_all(&bytes.collect::<Vec<_>>()).unwrap();
+}
+
+fn string(text: &str) -> Vec<u32> {
+    let mut bytes = [text.as_bytes(), &[0]].concat();
+    let length = bytes.len() as u32;
+    bytes.resize((bytes.len() + 3) & !3, 0);
+    let words = bytes.chunks(4).map(|word| u32::from_ne_bytes(word.try_into().unwrap()));
+    [length].into_iter().chain(words).collect()
+}
+
+impl Desk {
+    /// None without a libwayland-client to load, as on CI's 32-bit Linux runners.
+    fn new(capabilities: u32) -> Option<Self> {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        for (name, (interface, version)) in GLOBALS.into_iter().enumerate() {
+            let global = [vec![name as u32 + 1], string(interface), vec![version]].concat();
+            send(&mut server, REGISTRY, 0, &global);
+        }
+        send(&mut server, SYNC, 0, &[0]);
+
+        let connection = match Connection::from_socket(client) {
+            Ok(connection) => connection,
+            Err(ConnectError::NoWaylandLib) => {
+                eprintln!("SKIPPED: there is no libwayland-client to load");
+                return None;
+            },
+            Err(err) => panic!("{err}"),
+        };
+        let (globals, mut queue) = registry_queue_init::<WinitState>(&connection).unwrap();
+        let queue_handle = queue.handle();
+        let event_loop = calloop::EventLoop::try_new().unwrap();
+        let mut state = WinitState::new(&globals, &queue_handle, event_loop.handle()).unwrap();
+
+        let seat = state.seat_state.seats().next().unwrap();
+        send(&mut server, seat.id().protocol_id(), 0, &[capabilities]);
+        queue.blocking_dispatch(&mut state).unwrap();
+        let of_seat = &state.seats[&seat.id()];
+        let pointer = of_seat.pointer.as_ref().map(|it| it.pointer().id().protocol_id());
+        let touch = of_seat.touch.as_ref().map(|it| it.id().protocol_id());
+        let device = of_seat.data_device.as_ref().unwrap().id().protocol_id();
+
+        let surface = state.compositor_state.create_surface(&queue_handle);
+        let toplevel = state.xdg_shell.create_window(
+            surface.clone(),
+            WindowDecorations::RequestServer,
+            &queue_handle,
+        );
+        let window = ShellWindow::Toplevel(toplevel);
+        let toplevel = window.xdg_toplevel().unwrap().id().protocol_id();
+        let size = LogicalSize::new(800., 600.).into();
+        let window =
+            WindowState::new(connection.clone(), &queue_handle, &state, size, window, None);
+        let window = Arc::new(Mutex::new(window));
+        state.windows.get_mut().insert(make_wid(&surface), window.clone());
+
+        let source = WaylandSource::new(connection.clone(), queue);
+        let target = ActiveEventLoop {
+            event_loop_awakener: calloop::ping::make_ping().unwrap().0,
+            queue_handle,
+            control_flow: Cell::new(ControlFlow::default()),
+            exit: Cell::new(None),
+            state: RefCell::new(state),
+            wayland_dispatcher: calloop::Dispatcher::new(
+                source,
+                |_, queue, state: &mut WinitState| queue.dispatch_pending(state),
+            ),
+            connection,
+        };
+        server.set_nonblocking(true).unwrap();
+        let surface = surface.id().protocol_id();
+        Some(Self { target, window, surface, toplevel, pointer, touch, device, server })
+    }
+
+    fn hears(&mut self, object: u32, opcode: u32, arguments: &[u32]) {
+        send(&mut self.server, object, opcode, arguments);
+        let mut source = self.target.wayland_dispatcher.as_source_mut();
+        source.queue().blocking_dispatch(&mut self.target.state.borrow_mut()).unwrap();
+    }
+
+    /// One event of the mouse.
+    fn mouse(&mut self, opcode: u32, arguments: &[u32]) {
+        let pointer = self.pointer.unwrap();
+        self.hears(pointer, opcode, arguments);
+        self.hears(pointer, 5, &[]);
+    }
+
+    fn mouse_enters(&mut self, serial: u32) {
+        self.mouse(0, &[serial, self.surface, 5 << 8, 5 << 8]);
+    }
+
+    fn mouse_leaves(&mut self, serial: u32) {
+        self.mouse(1, &[serial, self.surface]);
+    }
+
+    fn button(&mut self, button: u32, pressed: bool, serial: u32) {
+        self.mouse(3, &[serial, 0, button, pressed.into()]);
+    }
+
+    /// One event of a finger.
+    fn finger(&mut self, opcode: u32, arguments: &[u32]) {
+        let touch = self.touch.unwrap();
+        self.hears(touch, opcode, arguments);
+        self.hears(touch, 3, &[]);
+    }
+
+    fn finger_down_on(&mut self, surface: u32, finger: u32, serial: u32) {
+        self.finger(0, &[serial, 0, surface, finger, 5 << 8, 5 << 8]);
+    }
+
+    fn finger_down(&mut self, finger: u32, serial: u32) {
+        self.finger_down_on(self.surface, finger, serial);
+    }
+
+    fn finger_moves(&mut self, finger: u32, x: u32, y: u32) {
+        self.finger(2, &[0, finger, x << 8, y << 8]);
+    }
+
+    fn finger_up(&mut self, finger: u32, serial: u32) {
+        self.finger(1, &[serial, 0, finger]);
+    }
+
+    fn fingers_cancelled(&mut self) {
+        self.hears(self.touch.unwrap(), 4, &[]);
+    }
+
+    fn window(&self) -> MutexGuard<'_, WindowState> {
+        self.window.lock().unwrap()
+    }
+
+    fn id(&self) -> crate::platform_impl::wayland::WindowId {
+        make_wid(self.window().window.wl_surface())
+    }
+
+    fn opens_popup(&self) -> PopupId {
+        let parent_id = WindowId::from(u64::from(self.id()));
+        let settings = PopupSettings { parent_id, grab: true, ..Default::default() };
+        self.target.create_popup(settings).unwrap()
+    }
+
+    /// Presents to `popup`: what the compositor answers with once it shows that.
+    fn presents(&mut self, popup: PopupId) -> u32 {
+        self.requests();
+        self.target.popup_frames(popup).unwrap().pre_present_notify();
+        let surface = self.popup_surface(popup);
+        let frame = |asked: &(u32, u32, Vec<u32>)| (asked.0, asked.1) == (surface, 3);
+        self.requests().into_iter().find(frame).unwrap().2[0]
+    }
+
+    /// Shows what `answer` was asked for: the popups that hear of it.
+    fn shows(&mut self, answer: u32) -> Vec<PopupId> {
+        self.hears(answer, 0, &[0]);
+        let shown = |event| match event {
+            PopupEvent::Shown { id } => id,
+            event => panic!("{event:?}"),
+        };
+        self.target.take_popup_events().into_iter().map(shown).collect()
+    }
+
+    fn popup_surface(&self, popup: PopupId) -> u32 {
+        self.target.state.borrow().popups[&popup].popup.wl_surface().id().protocol_id()
+    }
+
+    /// The requests since the last time: the object, the opcode and the arguments of each.
+    fn requests(&mut self) -> Vec<(u32, u32, Vec<u32>)> {
+        self.target.connection.flush().unwrap();
+        let mut bytes = Vec::new();
+        let end = self.server.read_to_end(&mut bytes).unwrap_err();
+        assert_eq!(end.kind(), ErrorKind::WouldBlock);
+        let word = |bytes: &[u8]| u32::from_ne_bytes(bytes.try_into().unwrap());
+        let words: Vec<_> = bytes.chunks_exact(4).map(word).collect();
+        let (mut at, mut requests) = (0, Vec::new());
+        while at < words.len() {
+            let next = at + (words[at + 1] >> 18) as usize;
+            requests.push((words[at], words[at + 1] & 0xffff, words[at + 2..next].to_vec()));
+            at = next;
+        }
+        requests
+    }
+
+    /// The serial the compositor is asked with, or none where it is not asked.
+    fn asks(&mut self, way: Way) -> Option<u32> {
+        self.requests();
+        let mut started = None;
+        let (object, opcode, serial) = match way {
+            Way::Menu => {
+                self.window().show_window_menu(LogicalPosition::new(1, 1));
+                (self.toplevel, 4, 1)
+            },
+            Way::Move => {
+                self.window().drag_window().unwrap();
+                (self.toplevel, 5, 1)
+            },
+            Way::Resize => {
+                self.window().drag_resize_window(ResizeDirection::South).unwrap();
+                (self.toplevel, 6, 1)
+            },
+            Way::Popup => {
+                let popup = self.opens_popup();
+                let state = self.target.state.borrow();
+                (state.popups[&popup].popup.xdg_popup().id().protocol_id(), 1, 1)
+            },
+            Way::Drag => {
+                let words = (vec!["text/plain".to_owned()], vec![b"words".to_vec()]);
+                started = Some(self.window().start_drag(words.0, 1, words.1, None).0);
+                (self.device, 0, 3)
+            },
+        };
+        let request = |asked: &(u32, u32, Vec<u32>)| (asked.0, asked.1) == (object, opcode);
+        let asked = self.requests().into_iter().find(request).map(|asked| asked.2[serial]);
+        assert_eq!(started.unwrap_or(asked.is_some()), asked.is_some(), "what the caller hears");
+        asked
+    }
+}
+
+/// What each way asks with after `presses`, and what a drag does.
+fn assert_asked(capabilities: u32, presses: fn(&mut Desk), asked: Option<u32>, drag: Option<u32>) {
+    for way in WAYS {
+        let Some(mut desk) = Desk::new(capabilities) else { return };
+        presses(&mut desk);
+        let expected = if way == Way::Drag { drag } else { asked };
+        assert_eq!(desk.asks(way), expected, "{way:?}");
+    }
+}
+
+#[test]
+fn a_finger_asks_with_its_press_after_a_click() {
+    let presses = |desk: &mut Desk| {
+        desk.mouse_enters(5);
+        desk.button(LEFT, true, 7);
+        desk.button(LEFT, false, 8);
+        desk.finger_down(0, 9);
+        desk.finger_moves(0, 40, 5);
+    };
+    assert_asked(POINTER | TOUCH, presses, Some(9), Some(9));
+}
+
+#[test]
+fn a_finger_asks_with_its_press_where_there_is_no_mouse() {
+    assert_asked(TOUCH, |desk| desk.finger_down(0, 9), Some(9), Some(9));
+}
+
+#[test]
+fn a_button_asks_with_its_press() {
+    let presses = |desk: &mut Desk| {
+        desk.finger_down(0, 3);
+        desk.finger_up(0, 4);
+        desk.mouse_enters(5);
+        desk.button(LEFT, true, 7);
+    };
+    assert_asked(POINTER | TOUCH, presses, Some(7), Some(7));
+}
+
+#[test]
+fn the_first_of_what_is_held_asks() {
+    let buttons = |desk: &mut Desk| {
+        desk.mouse_enters(5);
+        desk.button(LEFT, true, 7);
+        desk.button(RIGHT, true, 8);
+    };
+    assert_asked(POINTER, buttons, Some(7), Some(7));
+    let fingers = |desk: &mut Desk| {
+        desk.finger_down(0, 9);
+        desk.finger_down(1, 10);
+    };
+    assert_asked(TOUCH, fingers, Some(9), Some(9));
+}
+
+#[test]
+fn a_press_that_is_over_starts_no_drag() {
+    let click = |desk: &mut Desk| {
+        desk.mouse_enters(5);
+        desk.button(LEFT, true, 7);
+        desk.button(LEFT, false, 8);
+    };
+    assert_asked(POINTER, click, Some(8), None);
+    let tap = |desk: &mut Desk| {
+        desk.finger_down(0, 9);
+        desk.finger_up(0, 10);
+    };
+    assert_asked(TOUCH, tap, Some(9), None);
+    let taken = |desk: &mut Desk| {
+        desk.finger_down(0, 9);
+        desk.fingers_cancelled();
+    };
+    assert_asked(TOUCH, taken, Some(9), None);
+    assert_asked(POINTER | TOUCH, |_| {}, None, None);
+}
+
+#[test]
+fn one_press_starts_one_drag() {
+    let Some(mut desk) = Desk::new(POINTER | TOUCH) else { return };
+    desk.finger_down(0, 9);
+    assert_eq!(desk.asks(Way::Drag), Some(9));
+    assert_eq!(desk.asks(Way::Drag), None, "the compositor has the finger");
+    desk.mouse_enters(10);
+    desk.button(LEFT, true, 11);
+    assert_eq!(desk.asks(Way::Drag), Some(11));
+    assert_eq!(desk.asks(Way::Drag), None, "and the button");
+    // It says nothing more of either but that the mouse is gone.
+    desk.mouse_leaves(12);
+    desk.finger_down(1, 13);
+    assert_eq!(desk.asks(Way::Drag), Some(13));
+}
+
+#[test]
+fn a_finger_that_opened_a_popup_starts_no_drag() {
+    let Some(mut desk) = Desk::new(POINTER | TOUCH) else { return };
+    desk.mouse_enters(5);
+    desk.button(LEFT, true, 7);
+    desk.button(LEFT, false, 8);
+    desk.finger_down(0, 9);
+    assert_eq!(desk.asks(Way::Popup), Some(9), "a long press");
+    desk.finger_moves(0, 40, 5);
+    assert_eq!(desk.asks(Way::Drag), None, "the pointer would have it, which no lift ends");
+    desk.finger_down(1, 10);
+    assert_eq!(desk.asks(Way::Drag), None, "the compositor still goes by the first finger");
+    desk.finger_up(0, 11);
+    desk.finger_up(1, 12);
+    desk.finger_down(0, 13);
+    assert_eq!(desk.asks(Way::Drag), Some(13));
+}
+
+#[test]
+fn a_popup_asks_with_the_held_button_before_a_finger() {
+    let presses = |desk: &mut Desk| {
+        desk.mouse_enters(5);
+        desk.button(LEFT, true, 7);
+        desk.finger_down(0, 9);
+    };
+    for (way, asked) in [(Way::Popup, 7), (Way::Move, 9), (Way::Drag, 9)] {
+        let Some(mut desk) = Desk::new(POINTER | TOUCH) else { return };
+        presses(&mut desk);
+        assert_eq!(desk.asks(way), Some(asked), "{way:?}");
+    }
+}
+
+#[test]
+fn the_windows_menu_may_keep_the_release() {
+    for way in WAYS {
+        let Some(mut desk) = Desk::new(POINTER) else { return };
+        desk.mouse_enters(5);
+        desk.button(RIGHT, true, 7);
+        assert_eq!(desk.asks(Way::Menu), Some(7));
+        desk.button(LEFT, true, 10);
+        assert_eq!(desk.asks(way), Some(10), "{way:?}");
+    }
+}
+
+#[test]
+fn a_popups_next_picture_waits_until_the_last_was_shown() {
+    let Some(mut desk) = Desk::new(TOUCH) else { return };
+    let popup = desk.opens_popup();
+    let frames = desk.target.popup_frames(popup).unwrap();
+    assert!(!frames.must_wait(), "the first waits for nothing");
+
+    let answer = desk.presents(popup);
+    assert_eq!(desk.shows(answer), [], "nobody waited");
+    assert!(!frames.must_wait());
+
+    let answer = desk.presents(popup);
+    assert!(frames.must_wait());
+    let of_new_size = desk.presents(popup);
+    assert_eq!(desk.shows(answer), []);
+    assert!(frames.must_wait(), "for the one of the new size");
+    assert_eq!(desk.shows(of_new_size), [popup]);
+    assert!(!frames.must_wait());
+}
+
+#[test]
+fn a_popup_waits_for_its_own_pictures_only() {
+    let Some(mut desk) = Desk::new(TOUCH) else { return };
+    let (menu, submenu) = (desk.opens_popup(), desk.opens_popup());
+    let (answer, of_submenu) = (desk.presents(menu), desk.presents(submenu));
+    let waits = |desk: &Desk, popup| desk.target.popup_frames(popup).unwrap().must_wait();
+    assert!(waits(&desk, menu) && waits(&desk, submenu));
+    assert_eq!(desk.shows(of_submenu), [submenu]);
+    assert!(waits(&desk, menu) && !waits(&desk, submenu));
+
+    assert!(desk.target.destroy_popup(menu));
+    assert_eq!(desk.shows(answer), [], "it is gone");
+}
+
+/// What the popups are told of fingers: the popup, the finger, its phase and where it is.
+fn told(desk: &Desk) -> Vec<(PopupId, u64, TouchPhase, (f64, f64))> {
+    let touch = |event| match event {
+        PopupEvent::Touch { id, finger, phase, x, y } => (id, finger, phase, (x, y)),
+        event => panic!("{event:?}"),
+    };
+    desk.target.take_popup_events().into_iter().map(touch).collect()
+}
+
+/// The same for the window.
+fn window_told(desk: &Desk) -> Vec<(u64, TouchPhase, (f64, f64))> {
+    let touch = |event| match event {
+        Event::WindowEvent { event: WindowEvent::Touch(touch), .. } => {
+            (touch.id, touch.phase, touch.location.into())
+        },
+        event => panic!("{event:?}"),
+    };
+    desk.target.state.borrow_mut().events_sink.drain().map(touch).collect()
+}
+
+#[test]
+fn a_finger_on_a_popup_is_the_popups() {
+    use TouchPhase::{Ended, Moved, Started};
+    let Some(mut desk) = Desk::new(TOUCH) else { return };
+    let popup = desk.opens_popup();
+    let surface = desk.popup_surface(popup);
+
+    desk.finger_down_on(surface, 2, 9);
+    desk.finger_moves(2, 40, 300);
+    let at = (40., 300.);
+    assert_eq!(told(&desk), [(popup, 2, Started, (5., 5.)), (popup, 2, Moved, at)]);
+    assert_eq!(desk.asks(Way::Popup), Some(9), "the menu a row of it opens");
+    desk.finger_up(2, 10);
+    assert_eq!(told(&desk), [(popup, 2, Ended, at)], "though it left the popup");
+    assert!(window_told(&desk).is_empty());
+}
+
+#[test]
+fn fingers_on_the_window_and_on_a_popup_end_together() {
+    use TouchPhase::{Cancelled, Started};
+    let Some(mut desk) = Desk::new(TOUCH) else { return };
+    let (popup, at) = (desk.opens_popup(), (5., 5.));
+    let surface = desk.popup_surface(popup);
+    desk.finger_down(0, 7);
+    desk.finger_down_on(surface, 1, 8);
+    desk.fingers_cancelled();
+    assert_eq!(window_told(&desk), [(0, Started, at), (0, Cancelled, at)]);
+    assert_eq!(told(&desk), [(popup, 1, Started, at), (popup, 1, Cancelled, at)]);
+}
+
+#[test]
+fn a_finger_that_outlives_its_popup_is_let_go_of() {
+    let Some(mut desk) = Desk::new(TOUCH) else { return };
+    let popup = desk.opens_popup();
+    let surface = desk.popup_surface(popup);
+    desk.finger_down_on(surface, 0, 7);
+    assert!(desk.target.destroy_popup(popup));
+    desk.finger_up(0, 8);
+    assert_eq!(desk.asks(Way::Drag), None);
+}
