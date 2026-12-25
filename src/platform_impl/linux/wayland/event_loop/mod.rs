@@ -867,13 +867,14 @@ impl ActiveEventLoop {
         let internal_parent_id = WindowId(u64::from(settings.parent_id));
 
         // Get the root window's xdg_surface (clone to release lock)
-        let (root_xdg_surface, root_wl_surface, parent_scale_factor) = {
+        let (root_xdg_surface, root_wl_surface, parent_scale_factor, press) = {
             let parent_window = state.windows.borrow().get(&internal_parent_id)?.clone();
             let parent_guard = parent_window.lock().ok()?;
             (
                 parent_guard.window.xdg_surface().clone(),
                 parent_guard.window.wl_surface().clone(),
                 parent_guard.scale_factor(),
+                parent_guard.press(),
             )
         };
 
@@ -962,9 +963,10 @@ impl ActiveEventLoop {
                 "create_popup: parent popup isn't the topmost grab; creating this one without"
             );
         } else if settings.grab {
-            // Find the first pointer's seat and latest button serial for the grab.
-            // ThemedPointer wraps WlPointer which has WinitPointerData attached.
-            let grab_info = state.pointer_surfaces.values().next().and_then(|ptr| {
+            // With neither a pointer nor a finger on the window, as for a menu a key opened,
+            // the first pointer's last click.
+            let last_click = || {
+                let ptr = state.pointer_surfaces.values().next()?;
                 use sctk::reexports::client::Proxy;
                 let wl_ptr = ptr.pointer();
                 let winit_data =
@@ -975,9 +977,9 @@ impl ActiveEventLoop {
                     return None;
                 }
                 Some((winit_data.seat().clone(), serial))
-            });
+            };
 
-            if let Some((seat, serial)) = grab_info {
+            if let Some((seat, serial)) = press.or_else(last_click) {
                 popup.xdg_popup().grab(&seat, serial);
                 grabbed = true;
             }

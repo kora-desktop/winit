@@ -36,9 +36,18 @@ impl<T: PartialEq> Held<T> {
     }
 }
 
-/// The newest of the serials, which wrap around.
-pub fn newest(serials: impl IntoIterator<Item = u32>) -> Option<u32> {
-    serials.into_iter().reduce(|a, b| if (b.wrapping_sub(a) as i32) > 0 { b } else { a })
+/// The newest of the presses, each with its serial. Serials wrap around.
+pub fn newest<T>(presses: impl IntoIterator<Item = (T, u32)>) -> Option<(T, u32)> {
+    presses.into_iter().reduce(|a, b| if (b.1.wrapping_sub(a.1) as i32) > 0 { b } else { a })
+}
+
+/// The press to ask with for what the compositor gives to one: of those `held`, or else the
+/// `last` of each device. One that is over still opens a popup.
+pub fn press_to_ask_with<T>(
+    held: impl IntoIterator<Item = (T, u32)>,
+    last: impl IntoIterator<Item = (T, u32)>,
+) -> Option<(T, u32)> {
+    newest(held).or_else(|| newest(last))
 }
 
 #[cfg(test)]
@@ -84,9 +93,23 @@ mod tests {
 
     #[test]
     fn the_newest_of_a_button_and_a_finger() {
-        assert_eq!(newest([]), None);
-        assert_eq!(newest([4, 9]), Some(9));
-        assert_eq!(newest([9, 4]), Some(9));
-        assert_eq!(newest([u32::MAX, 3]), Some(3), "they wrap around");
+        assert_eq!(newest::<&str>([]), None);
+        assert_eq!(newest([("button", 4), ("finger", 9)]), Some(("finger", 9)));
+        assert_eq!(newest([("button", 9), ("finger", 4)]), Some(("button", 9)));
+        let wrapped = [("button", u32::MAX), ("finger", 3)];
+        assert_eq!(newest(wrapped), Some(("finger", 3)));
+    }
+
+    #[test]
+    fn a_finger_moves_a_window_that_a_mouse_was_used_on() {
+        let click = ("button", 7);
+        let finger = ("finger", 9);
+        assert_eq!(press_to_ask_with([finger], [click, finger]), Some(finger));
+        assert_eq!(press_to_ask_with([click], [click, ("finger", 3)]), Some(click));
+        // A finger still down while the mouse clicks elsewhere is the one that asks.
+        assert_eq!(press_to_ask_with([finger], [("button", 12), finger]), Some(finger));
+        // A menu that opens as the press ends.
+        assert_eq!(press_to_ask_with([], [click, finger]), Some(finger));
+        assert_eq!(press_to_ask_with::<&str>([], []), None);
     }
 }
