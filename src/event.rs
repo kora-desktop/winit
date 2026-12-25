@@ -107,7 +107,7 @@ pub enum DndWindowEvent {
     Leave,
     /// The user dropped the data on the surface.
     Drop,
-    /// Data received for a requested MIME type.
+    /// Data received for a requested MIME type: empty when none came.
     DataReceived {
         /// The MIME type.
         mime_type: String,
