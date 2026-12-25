@@ -352,6 +352,50 @@ fn one_press_starts_one_drag() {
     assert_eq!(desk.asks(Way::Drag), Some(13));
 }
 
+#[test]
+fn a_finger_that_opened_a_popup_starts_no_drag() {
+    let Some(mut desk) = Desk::new(POINTER | TOUCH) else { return };
+    desk.mouse_enters(5);
+    desk.button(LEFT, true, 7);
+    desk.button(LEFT, false, 8);
+    desk.finger_down(0, 9);
+    assert_eq!(desk.asks(Way::Popup), Some(9), "a long press");
+    desk.finger_moves(0, 40, 5);
+    assert_eq!(desk.asks(Way::Drag), None, "the pointer would have it, which no lift ends");
+    desk.finger_down(1, 10);
+    assert_eq!(desk.asks(Way::Drag), None, "the compositor still goes by the first finger");
+    desk.finger_up(0, 11);
+    desk.finger_up(1, 12);
+    desk.finger_down(0, 13);
+    assert_eq!(desk.asks(Way::Drag), Some(13));
+}
+
+#[test]
+fn a_popup_asks_with_the_held_button_before_a_finger() {
+    let presses = |desk: &mut Desk| {
+        desk.mouse_enters(5);
+        desk.button(LEFT, true, 7);
+        desk.finger_down(0, 9);
+    };
+    for (way, asked) in [(Way::Popup, 7), (Way::Move, 9), (Way::Drag, 9)] {
+        let Some(mut desk) = Desk::new(POINTER | TOUCH) else { return };
+        presses(&mut desk);
+        assert_eq!(desk.asks(way), Some(asked), "{way:?}");
+    }
+}
+
+#[test]
+fn the_windows_menu_may_keep_the_release() {
+    for way in WAYS {
+        let Some(mut desk) = Desk::new(POINTER) else { return };
+        desk.mouse_enters(5);
+        desk.button(RIGHT, true, 7);
+        assert_eq!(desk.asks(Way::Menu), Some(7));
+        desk.button(LEFT, true, 10);
+        assert_eq!(desk.asks(way), Some(10), "{way:?}");
+    }
+}
+
 /// What the popups are told of fingers: the popup, the finger, its phase and where it is.
 fn told(desk: &Desk) -> Vec<(PopupId, u64, TouchPhase, (f64, f64))> {
     let touch = |event| match event {

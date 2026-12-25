@@ -99,7 +99,7 @@ changelog entry.
   has no icon, as `wl_data_device.start_drag` allows.
 - On Wayland, `WindowExtWayland::start_drag` works for a finger too, also without a mouse, and returns
   `false` when no button or finger is held on the window: a compositor refuses such a drag without a
-  word, and the app waited for its end.
+  word, and the app waited for its end. A finger that opened a popup that grabs starts none either.
 - On Wayland, a finger moves and resizes a window that a mouse was used on before, and opens its menu
   and a popup that grabs, also without a mouse. Each asks with the press that is held, and with the
   last one when none is.

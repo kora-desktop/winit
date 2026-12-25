@@ -403,7 +403,7 @@ impl WinitPointerData {
         self.inner.lock().unwrap().held.serial()
     }
 
-    /// A drag took what is held.
+    /// A drag or a menu of the compositor took what is held.
     pub fn let_go(&self) {
         self.inner.lock().unwrap().held.clear();
     }
