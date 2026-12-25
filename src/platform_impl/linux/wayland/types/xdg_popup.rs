@@ -11,7 +11,7 @@ use sctk::shell::xdg::{XdgPositioner, XdgShell};
 use wayland_protocols::xdg::shell::client::xdg_positioner;
 
 use crate::dpi::LogicalSize;
-use crate::event::WindowEvent;
+use crate::event::{TouchPhase, WindowEvent};
 use crate::platform_impl::wayland::types::background_effect::BackgroundEffect;
 use crate::platform_impl::wayland::types::cosmic_corner_radius::CornerRadiusController;
 use crate::platform_impl::wayland::types::cosmic_tooltip::TooltipHandle;
@@ -562,6 +562,9 @@ pub enum PopupEvent {
     PointerMotion { id: PopupId, x: f64, y: f64 },
     /// Pointer button pressed/released on the popup surface.
     PointerButton { id: PopupId, button: u32, pressed: bool },
+    /// A finger that went down on the popup surface. `x` and `y` are from the surface's origin,
+    /// in logical pixels, also where the finger has left it.
+    Touch { id: PopupId, finger: u64, phase: TouchPhase, x: f64, y: f64 },
     /// Keyboard input on the popup surface while it has keyboard focus: `Focused`,
     /// `ModifiersChanged` and `KeyboardInput`, as a window receives them.
     Window { id: PopupId, event: WindowEvent },
