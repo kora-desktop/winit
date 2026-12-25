@@ -21,12 +21,14 @@ use crate::event::WindowEvent;
 use crate::keyboard::ModifiersState;
 use crate::platform_impl::wayland::state::WinitState;
 
+mod held;
 mod keyboard;
 mod keyboard_shortcuts_inhibit;
 mod pointer;
 mod text_input;
 mod touch;
 
+pub use held::{newest, Held};
 pub use keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState;
 pub use pointer::relative_pointer::RelativePointerState;
 pub use pointer::{PointerConstraintsState, WinitPointerData, WinitPointerDataExt};

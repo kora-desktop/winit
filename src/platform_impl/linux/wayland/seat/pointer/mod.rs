@@ -30,6 +30,7 @@ use sctk::seat::SeatState;
 use crate::dpi::{LogicalPosition, PhysicalPosition};
 use crate::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 
+use crate::platform_impl::wayland::seat::Held;
 use crate::platform_impl::wayland::state::WinitState;
 use crate::platform_impl::wayland::{self, DeviceId, WindowId};
 
@@ -397,6 +398,16 @@ impl WinitPointerData {
         self.sctk_data.latest_button_serial().unwrap_or_default()
     }
 
+    /// Serial of the press a drag may be asked for with.
+    pub fn held_serial(&self) -> Option<u32> {
+        self.inner.lock().unwrap().held.serial()
+    }
+
+    /// A drag took what is held.
+    pub fn let_go(&self) {
+        self.inner.lock().unwrap().held.clear();
+    }
+
     /// Last enter serial.
     pub fn latest_enter_serial(&self) -> u32 {
         self.sctk_data.latest_enter_serial().unwrap_or_default()
@@ -439,6 +450,9 @@ pub struct WinitPointerDataInner {
     /// Serial of the last button event.
     latest_button_serial: u32,
 
+    /// The buttons that are down.
+    held: Held<u32>,
+
     /// Currently focused window.
     surface: Option<WindowId>,
 
@@ -447,9 +461,16 @@ pub struct WinitPointerDataInner {
 }
 
 impl WinitPointerDataInner {
-    /// Follows the scroll of fingers through every pointer event, and returns the phase of one
-    /// that scrolls.
+    /// Follows what is held and the scroll of fingers through every pointer event, and returns
+    /// the phase of one that scrolls.
     fn follow(&mut self, event: &PointerEventKind) -> TouchPhase {
+        match event {
+            PointerEventKind::Press { button, serial, .. } => self.held.press(*button, *serial),
+            PointerEventKind::Release { button, .. } => self.held.release(button),
+            // The pointer leaves nothing while a button is held but for a drag.
+            PointerEventKind::Leave { .. } => self.held.clear(),
+            _ => {},
+        }
         match event {
             PointerEventKind::Axis { horizontal, vertical, source, .. } => {
                 let phase = scroll_phase(self.phase, horizontal, vertical, *source);
@@ -491,6 +512,7 @@ impl Default for WinitPointerDataInner {
             locked_pointer: None,
             confined_pointer: None,
             latest_button_serial: 0,
+            held: Held::default(),
             phase: TouchPhase::Ended,
         }
     }
@@ -710,6 +732,24 @@ mod tests {
         let stop = AxisScroll { stop: true, ..AxisScroll::default() };
         let ended = scroll_phase(TouchPhase::Moved, &none, &stop, Some(AxisSource::Finger));
         assert_eq!(ended, TouchPhase::Ended);
+    }
+
+    #[test]
+    fn a_drag_needs_a_button_that_is_held() {
+        const LEFT: u32 = 0x110;
+        let press = |serial| PointerEventKind::Press { time: 0, button: LEFT, serial };
+        let mut pointer = WinitPointerDataInner::default();
+
+        let _ = pointer.follow(&press(3));
+        let _ = pointer.follow(&PointerEventKind::Motion { time: 0 });
+        assert_eq!(pointer.held.serial(), Some(3));
+        let _ = pointer.follow(&PointerEventKind::Release { time: 0, button: LEFT, serial: 4 });
+        assert_eq!(pointer.held.serial(), None);
+
+        // A drag that someone else began took the pointer away, and its release too.
+        let _ = pointer.follow(&press(5));
+        let _ = pointer.follow(&PointerEventKind::Leave { serial: 6 });
+        assert_eq!(pointer.held.serial(), None);
     }
 
     #[test]

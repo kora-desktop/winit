@@ -485,8 +485,8 @@ pub trait WindowExtWayland {
     /// If `None`, the drag has no icon and the compositor shows only the pointer.
     ///
     /// Returns `(true, mime_types, data)` if the drag was started, or
-    /// `(false, mime_types, data)` if it could not be started (e.g. not
-    /// Wayland, no pointer serial, protocol unavailable).
+    /// `(false, mime_types, data)` if it could not be started: not Wayland,
+    /// protocol unavailable, or no button or finger held on the window.
     fn start_drag(
         &self,
         mime_types: Vec<String>,
