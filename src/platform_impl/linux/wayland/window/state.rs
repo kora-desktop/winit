@@ -66,7 +66,7 @@ use crate::platform_impl::{PlatformCustomCursor, WindowId};
 use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
 
 use crate::platform_impl::wayland::seat::{
-    PointerConstraintsState, SurroundingChange, SurroundingText, WinitPointerData,
+    newest, Held, PointerConstraintsState, SurroundingChange, SurroundingText, WinitPointerData,
     WinitPointerDataExt, ZwpTextInputV3Ext,
 };
 use crate::platform_impl::wayland::state::{WindowCompositorUpdate, WinitState};
@@ -263,6 +263,9 @@ pub struct WindowState {
     /// window never moves.
     last_touch_down: Option<(WlSeat, u32)>,
 
+    /// The fingers that are down on this window.
+    fingers: Held<i32>,
+
     /// The underlying SCTK window.
     pub window: ShellWindow,
 
@@ -341,6 +344,7 @@ impl WindowState {
             seat_focus: Default::default(),
             has_pending_move: None,
             last_touch_down: None,
+            fingers: Held::default(),
             ime_allowed: false,
             ime_purpose: ImePurpose::Normal,
             ime_cursor_area: None,
@@ -609,6 +613,14 @@ impl WindowState {
     /// to the compositor (see [`Self::last_touch_down`]).
     pub fn set_last_touch_down(&mut self, seat: WlSeat, serial: u32) {
         self.last_touch_down = Some((seat, serial));
+    }
+
+    pub fn finger_down(&mut self, id: i32, serial: u32) {
+        self.fingers.press(id, serial);
+    }
+
+    pub fn finger_up(&mut self, id: i32) {
+        self.fingers.release(&id);
     }
 
     pub fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
@@ -1905,10 +1917,11 @@ impl WindowState {
     ///
     /// Creates a `wl_data_source` with the given MIME types and actions,
     /// stores the pre-serialized data for `send` events, and calls
-    /// `wl_data_device.start_drag(…)` with the latest pointer serial.
+    /// `wl_data_device.start_drag(…)` with the serial of the button or the
+    /// finger that is held.
     ///
     /// Returns `true` if the drag was started, `false` if DnD is unavailable
-    /// or no pointer serial is available.
+    /// or nothing is held: the compositor would refuse it without a word.
     ///
     /// `icon_pixels` is `(width, height, pixels, buffer_scale)` for HiDPI support.
     pub fn start_drag(
@@ -1936,37 +1949,15 @@ impl WindowState {
             },
         };
 
-        // Get the latest pointer serial.
-        let serial = self
-            .pointers
-            .iter()
-            .filter_map(|p| p.upgrade())
-            .map(|p| p.pointer().winit_data().latest_button_serial())
-            .find(|&s| s != 0);
-
-        let serial = match serial {
-            Some(s) => s,
-            None => {
-                tracing::error!("No pointer serial available for DnD start_drag");
-                return (false, mime_types, data);
-            },
+        let pointers: Vec<_> = self.pointers.iter().filter_map(|p| p.upgrade()).collect();
+        let buttons = pointers.iter().filter_map(|p| p.pointer().winit_data().held_serial());
+        let Some(serial) = newest(buttons.chain(self.fingers.serial())) else {
+            tracing::warn!("no button or finger is held, cannot start drag");
+            return (false, mime_types, data);
         };
-
-        // Get the seat from the first pointer.
-        let seat = self
-            .pointers
-            .iter()
-            .filter_map(|p| p.upgrade())
-            .map(|p| p.pointer().winit_data().seat().clone())
-            .next();
-
-        let _seat = match seat {
-            Some(s) => s,
-            None => {
-                tracing::error!("No seat available for DnD start_drag");
-                return (false, mime_types, data);
-            },
-        };
+        // The compositor keeps it from here on, and does not say when it is let go of.
+        pointers.iter().for_each(|p| p.pointer().winit_data().let_go());
+        self.fingers.clear();
 
         // Create the data source with pre-serialized payload as user_data.
         let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());

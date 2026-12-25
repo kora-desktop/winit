@@ -34,6 +34,7 @@ impl TouchHandler for WinitState {
                 // Remember the touch grab serial so a touch-driven header drag
                 // can start an interactive window move/resize.
                 window.set_last_touch_down(touch.seat().clone(), serial);
+                window.finger_down(id, serial);
                 window.scale_factor()
             },
             None => return,
@@ -90,7 +91,11 @@ impl TouchHandler for WinitState {
 
         let window_id = wayland::make_wid(&touch_point.surface);
         let scale_factor = match self.windows.get_mut().get(&window_id) {
-            Some(window) => window.lock().unwrap().scale_factor(),
+            Some(window) => {
+                let mut window = window.lock().unwrap();
+                window.finger_up(id);
+                window.scale_factor()
+            },
             None => return,
         };
 
@@ -165,7 +170,11 @@ impl TouchHandler for WinitState {
         for (id, touch_point) in seat_state.touch_map.drain() {
             let window_id = wayland::make_wid(&touch_point.surface);
             let scale_factor = match self.windows.get_mut().get(&window_id) {
-                Some(window) => window.lock().unwrap().scale_factor(),
+                Some(window) => {
+                    let mut window = window.lock().unwrap();
+                    window.finger_up(id);
+                    window.scale_factor()
+                },
                 None => return,
             };
 
