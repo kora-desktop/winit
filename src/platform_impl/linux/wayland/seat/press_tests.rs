@@ -571,7 +571,7 @@ fn a_drag_of_the_mouse_leaves_a_finger_alone() {
 
 #[test]
 fn a_popup_waits_for_no_picture_that_failed() {
-    let Some(mut desk) = Desk::new(0) else { return };
+    let Some(mut desk) = Desk::new(TOUCH) else { return };
     let popup = desk.opens_popup();
     let frames = desk.target.popup_frames(popup).unwrap();
     let first = desk.presents(popup);
