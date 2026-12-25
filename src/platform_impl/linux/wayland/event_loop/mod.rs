@@ -23,7 +23,8 @@ use tracing::warn;
 
 use super::types::wayland_dnd::tell_windows;
 use super::types::xdg_popup::{
-    card_rect, holds_topmost_grab, PopupId, PopupPadding, PopupPlacement, PopupSettings, PopupState,
+    card_rect, holds_topmost_grab, PopupFrames, PopupId, PopupPadding, PopupPlacement,
+    PopupSettings, PopupState,
 };
 
 use crate::cursor::OnlyCursorImage;
@@ -1159,6 +1160,17 @@ impl ActiveEventLoop {
             std::ptr::NonNull::new(surface_ptr as *mut _)?,
             std::ptr::NonNull::new(display_ptr as *mut _)?,
         ))
+    }
+
+    /// Tells when to present to a popup.
+    pub fn popup_frames(&self, popup_id: PopupId) -> Option<PopupFrames> {
+        let state = self.state.borrow();
+        let popup = state.popups.get(&popup_id)?;
+        Some(PopupFrames {
+            surface: popup.popup.wl_surface().clone(),
+            queue_handle: self.queue_handle.clone(),
+            unshown: popup.unshown.clone(),
+        })
     }
 
     /// Resize a popup surface.
