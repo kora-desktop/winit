@@ -965,8 +965,7 @@ impl ActiveEventLoop {
                 "create_popup: parent popup isn't the topmost grab; creating this one without"
             );
         } else if settings.grab {
-            // With neither a pointer nor a finger on the window, as for a menu a key opened,
-            // the first pointer's last click.
+            // With nothing pressed on the window yet, the first pointer's last click elsewhere.
             let last_click = || {
                 let ptr = state.pointer_surfaces.values().next()?;
                 use sctk::reexports::client::Proxy;

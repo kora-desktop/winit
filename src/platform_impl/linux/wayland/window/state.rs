@@ -86,8 +86,8 @@ pub struct WindowState {
     identity: Option<crate::platform_impl::wayland::types::kora_toplevel_identity::IdentityHandle>,
     app_commands:
         Option<crate::platform_impl::wayland::types::kora_app_commands::AppCommandsHandle>,
-    /// Seat and serial of the latest key press while focused, for requests that
-    /// must name the input that caused them.
+    /// Seat and serial of the latest key press while this window or a popup of it had
+    /// the keyboard, for requests that must name the input that caused them.
     last_key_press: Option<(WlSeat, u32)>,
     /// The connection to Wayland server.
     pub connection: Connection,
@@ -620,8 +620,8 @@ impl WindowState {
         newest(held)
     }
 
-    /// The press to ask the compositor with for a move, a resize or a menu.
-    pub fn press(&self) -> Option<(WlSeat, u32)> {
+    /// The last press of a finger and of each pointer.
+    fn last_presses(&self) -> Vec<(WlSeat, u32)> {
         let mut last: Vec<_> = self.last_touch_down.clone().into_iter().collect();
         self.apply_on_pointer(|_, data| {
             let serial = data.latest_button_serial();
@@ -630,13 +630,20 @@ impl WindowState {
                 last.push((data.seat().clone(), serial));
             }
         });
-        press_to_ask_with(self.held_finger().into_iter().chain(self.held_button()), last)
+        last
+    }
+
+    /// The press to ask the compositor with for a move, a resize or a menu.
+    pub fn press(&self) -> Option<(WlSeat, u32)> {
+        let held = self.held_finger().into_iter().chain(self.held_button());
+        press_to_ask_with(held, self.last_presses())
     }
 
     /// The press to ask with for a popup's grab. The compositor compares it with what holds the
-    /// pointer, so a button that is held goes before a finger.
+    /// pointer, so a button that is held goes before a finger. A key may open a popup too.
     pub fn popup_press(&self) -> Option<(WlSeat, u32)> {
-        self.held_button().or_else(|| self.press())
+        let held = self.held_button().or_else(|| self.held_finger());
+        press_to_ask_with(held, self.last_presses().into_iter().chain(self.last_key_press.clone()))
     }
 
     /// A popup has the pointer's grab now, with a press of this window. A drag that a finger

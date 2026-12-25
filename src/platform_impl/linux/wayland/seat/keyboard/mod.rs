@@ -166,10 +166,17 @@ impl Dispatch<WlKeyboard, KeyboardData, WinitState> for WinitState {
             } => {
                 let key = key + 8;
 
-                if let Some(KeyboardFocus::Window(window_id)) = *data.focus.lock().unwrap() {
-                    if let Some(window) = state.windows.get_mut().get(&window_id) {
-                        window.lock().unwrap().note_key_press(data.seat.clone(), serial);
-                    }
+                let window_id = match *data.focus.lock().unwrap() {
+                    Some(KeyboardFocus::Window(id)) => Some(id),
+                    Some(KeyboardFocus::Popup(id)) => {
+                        state.popups.get(&id).map(|popup| popup.parent_id)
+                    },
+                    None => None,
+                };
+                if let Some(window) =
+                    window_id.and_then(|window_id| state.windows.get_mut().get(&window_id))
+                {
+                    window.lock().unwrap().note_key_press(data.seat.clone(), serial);
                 }
 
                 state.dispatched_events |= key_input(

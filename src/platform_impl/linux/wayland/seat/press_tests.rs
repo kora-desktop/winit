@@ -34,6 +34,7 @@ const REGISTRY: u32 = 2;
 const SYNC: u32 = 3;
 
 const POINTER: u32 = 1;
+const KEYBOARD: u32 = 2;
 const TOUCH: u32 = 4;
 const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
@@ -57,6 +58,7 @@ struct Desk {
     surface: u32,
     toplevel: u32,
     pointer: Option<u32>,
+    keyboard: Option<u32>,
     touch: Option<u32>,
     device: u32,
     server: UnixStream,
@@ -78,8 +80,13 @@ fn string(text: &str) -> Vec<u32> {
 }
 
 impl Desk {
-    /// None without a libwayland-client to load, as on CI's 32-bit Linux runners.
+    /// None without a libwayland-client to load, as on CI's 32-bit Linux runners, or without a
+    /// libxkbcommon where there is a keyboard.
     fn new(capabilities: u32) -> Option<Self> {
+        if capabilities & KEYBOARD != 0 && xkbcommon_dl::xkbcommon_option().is_none() {
+            eprintln!("SKIPPED: there is no libxkbcommon to load");
+            return None;
+        }
         let (client, mut server) = UnixStream::pair().unwrap();
         for (name, (interface, version)) in GLOBALS.into_iter().enumerate() {
             let global = [vec![name as u32 + 1], string(interface), vec![version]].concat();
@@ -105,6 +112,7 @@ impl Desk {
         queue.blocking_dispatch(&mut state).unwrap();
         let of_seat = &state.seats[&seat.id()];
         let pointer = of_seat.pointer.as_ref().map(|it| it.pointer().id().protocol_id());
+        let keyboard = of_seat.keyboard_state.as_ref().map(|it| it.keyboard.id().protocol_id());
         let touch = of_seat.touch.as_ref().map(|it| it.id().protocol_id());
         let device = of_seat.data_device.as_ref().unwrap().id().protocol_id();
 
@@ -137,7 +145,7 @@ impl Desk {
         };
         server.set_nonblocking(true).unwrap();
         let surface = surface.id().protocol_id();
-        Some(Self { target, window, surface, toplevel, pointer, touch, device, server })
+        Some(Self { target, window, surface, toplevel, pointer, keyboard, touch, device, server })
     }
 
     fn hears(&mut self, object: u32, opcode: u32, arguments: &[u32]) {
@@ -163,6 +171,20 @@ impl Desk {
 
     fn button(&mut self, button: u32, pressed: bool, serial: u32) {
         self.mouse(3, &[serial, 0, button, pressed.into()]);
+    }
+
+    /// The keyboard comes to `surface`, its keys without a repeat.
+    fn keys_go_to(&mut self, surface: u32, serial: u32) {
+        let keyboard = self.keyboard.unwrap();
+        self.hears(keyboard, 5, &[0, 0]);
+        self.hears(keyboard, 1, &[serial, surface, 0]);
+    }
+
+    fn key(&mut self, serial: u32) {
+        let keyboard = self.keyboard.unwrap();
+        for (pressed, serial) in [(1, serial), (0, serial + 1)] {
+            self.hears(keyboard, 3, &[serial, 0, 57, pressed]);
+        }
     }
 
     /// One event of a finger.
@@ -401,6 +423,27 @@ fn a_popup_asks_with_the_held_button_before_a_finger() {
         presses(&mut desk);
         assert_eq!(desk.asks(way), Some(asked), "{way:?}");
     }
+}
+
+#[test]
+fn a_popup_that_a_key_opens_asks_with_the_key() {
+    let Some(mut desk) = Desk::new(POINTER | KEYBOARD | TOUCH) else { return };
+    desk.keys_go_to(desk.surface, 3);
+    desk.key(5);
+    assert_eq!(desk.asks(Way::Move), None, "a key moves no window");
+    assert_eq!(desk.asks(Way::Popup), Some(5), "nothing else was ever pressed");
+
+    desk.finger_down(0, 7);
+    assert_eq!(desk.asks(Way::Popup), Some(7));
+    desk.finger_up(0, 8);
+    desk.key(9);
+    assert_eq!(desk.asks(Way::Move), Some(7));
+    assert_eq!(desk.asks(Way::Popup), Some(9), "newer than the tap");
+
+    let popup = desk.opens_popup();
+    desk.keys_go_to(desk.popup_surface(popup), 11);
+    desk.key(12);
+    assert_eq!(desk.asks(Way::Popup), Some(12), "the menu a row of it opens");
 }
 
 #[test]
