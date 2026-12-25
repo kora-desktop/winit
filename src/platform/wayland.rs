@@ -26,7 +26,7 @@ pub use crate::window::Theme;
 // Re-export popup types for the public API
 #[cfg(wayland_platform)]
 pub use crate::platform_impl::wayland::types::xdg_popup::{
-    PopupAnchor, PopupBlurStyle, PopupEvent, PopupGravity, PopupId, PopupSettings,
+    PopupAnchor, PopupBlurStyle, PopupEvent, PopupFrames, PopupGravity, PopupId, PopupSettings,
 };
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to Wayland.
@@ -87,6 +87,15 @@ pub trait ActiveEventLoopExtWayland {
     /// Returns (surface_ptr, display_ptr) for creating a wgpu surface.
     #[cfg(wayland_platform)]
     fn popup_raw_handles(&self, popup_id: PopupId) -> Option<(NonNull<c_void>, NonNull<c_void>)>;
+
+    /// Tells when to present to a popup.
+    ///
+    /// Presenting before the compositor showed the popup's last picture waits for that, for good
+    /// when nothing shows the popup any more. Ask it before each picture. With Vulkan, one of a
+    /// new size waits for nothing, as it goes to a new swapchain; OpenGL keeps its surface, and
+    /// waits.
+    #[cfg(wayland_platform)]
+    fn popup_frames(&self, popup_id: PopupId) -> Option<PopupFrames>;
 
     /// Resize a popup surface.
     ///
@@ -161,6 +170,15 @@ impl ActiveEventLoopExtWayland for ActiveEventLoop {
     fn popup_raw_handles(&self, popup_id: PopupId) -> Option<(NonNull<c_void>, NonNull<c_void>)> {
         match &self.p {
             crate::platform_impl::ActiveEventLoop::Wayland(w) => w.popup_raw_handles(popup_id),
+            #[cfg(x11_platform)]
+            _ => None,
+        }
+    }
+
+    #[cfg(wayland_platform)]
+    fn popup_frames(&self, popup_id: PopupId) -> Option<PopupFrames> {
+        match &self.p {
+            crate::platform_impl::ActiveEventLoop::Wayland(w) => w.popup_frames(popup_id),
             #[cfg(x11_platform)]
             _ => None,
         }
@@ -485,8 +503,8 @@ pub trait WindowExtWayland {
     /// If `None`, the drag has no icon and the compositor shows only the pointer.
     ///
     /// Returns `(true, mime_types, data)` if the drag was started, or
-    /// `(false, mime_types, data)` if it could not be started (e.g. not
-    /// Wayland, no pointer serial, protocol unavailable).
+    /// `(false, mime_types, data)` if it could not be started: not Wayland,
+    /// protocol unavailable, or no button or finger held on the window.
     fn start_drag(
         &self,
         mime_types: Vec<String>,

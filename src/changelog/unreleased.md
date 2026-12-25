@@ -72,6 +72,10 @@ changelog entry.
   methods the text around the caret (`set_surrounding_text`), never for a password field.
 - On Wayland, add `PopupSettings::blur_style`, which sets a popup blur's radius, saturation,
   frosted tint and border (`org_kde_kwin_blur` versions 2 and 3).
+- On Wayland, add `ActiveEventLoopExtWayland::popup_frames` and `PopupEvent::Shown`, which say when
+  the compositor showed a popup's last picture: presenting before that waits for it, for good when
+  nothing shows the popup any more.
+- On Wayland, add `PopupEvent::Touch`, a finger on a popup: only a mouse reached one before.
 - On iOS, attach new windows to the connected scene, so an app that adopts the UIScene
   lifecycle (which iOS 27 requires) shows its window.
 
@@ -96,6 +100,12 @@ changelog entry.
   once it left or was finished.
 - On Wayland, a drag started without an icon no longer shows a solid white square: it
   has no icon, as `wl_data_device.start_drag` allows.
+- On Wayland, `WindowExtWayland::start_drag` works for a finger too, also without a mouse, and returns
+  `false` when no button or finger is held on the window: a compositor refuses such a drag without a
+  word, and the app waited for its end. A finger that opened a popup that grabs starts none either.
+- On Wayland, a finger moves and resizes a window that a mouse was used on before, and opens its menu
+  and a popup that grabs, also without a mouse. Each asks with the press that is held, and with the
+  last one when none is.
 - On iOS, update the safe area when the screen turns, in an app that adopts the UIScene lifecycle.
 - On Wayland, a scroll of a pointing stick is `TouchPhase::Moved` throughout, as a wheel's is, and
   a touchpad's that follows a wheel's begins with `TouchPhase::Started`.
