@@ -758,16 +758,16 @@ impl Window {
     /// Signal that the destination has finished processing the drop.
     #[inline]
     pub fn dnd_finish(&self) {
-        self.window_state.lock().unwrap().dnd_finish()
+        self.window_state.lock().unwrap().dnd_finish();
+        // The drop ends with the loop's iteration, which can be over for a caller elsewhere.
+        self.event_loop_awakener.ping();
     }
 
     /// Request data from the current DnD offer for the specified MIME type.
     #[inline]
     pub fn dnd_request_data(&self, mime_type: &str) {
-        self.window_state.lock().unwrap().dnd_request_data(mime_type);
-        // The data waits in `pending_data` until the loop's next iteration; wake the loop so
-        // `DataReceived` is sent now instead of on the next input event.
-        self.event_loop_awakener.ping();
+        let wake = self.event_loop_awakener.clone();
+        self.window_state.lock().unwrap().dnd_request_data(mime_type, wake);
     }
 
     #[inline]

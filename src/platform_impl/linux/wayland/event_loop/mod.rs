@@ -21,6 +21,7 @@ use sctk::reexports::client::{globals, Connection, QueueHandle};
 use sctk::shell::xdg::popup::Popup;
 use tracing::warn;
 
+use super::types::wayland_dnd::tell_windows;
 use super::types::xdg_popup::{
     card_rect, holds_topmost_grab, PopupId, PopupPadding, PopupPlacement, PopupSettings, PopupState,
 };
@@ -28,7 +29,7 @@ use super::types::xdg_popup::{
 use crate::cursor::OnlyCursorImage;
 use crate::dpi::LogicalSize;
 use crate::error::{EventLoopError, OsError as RootOsError};
-use crate::event::{DndWindowEvent, Event, InnerSizeWriter, StartCause, WindowEvent};
+use crate::event::{Event, InnerSizeWriter, StartCause, WindowEvent};
 use crate::event_loop::{ActiveEventLoop as RootActiveEventLoop, ControlFlow, DeviceEvents};
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::platform::min_timeout;
@@ -554,34 +555,6 @@ impl<T: 'static> EventLoop<T> {
             }
         });
 
-        // Drain pending DnD data and dispatch as DataReceived events
-        self.with_state(|state| {
-            let mut guard = state.dnd_session.shared_offer.lock().unwrap();
-            let pending = std::mem::take(&mut guard.pending_data);
-            drop(guard);
-
-            if !pending.is_empty() {
-                // Deliver to the window the Drop landed on (captured at Drop time),
-                // since `focused_window` was cleared by the Leave that precedes the
-                // data arriving. Fall back to focused/first only if unset.
-                let target_window = state
-                    .dnd_session
-                    .drop_window
-                    .take()
-                    .or(state.dnd_session.focused_window)
-                    .or_else(|| state.windows.borrow().keys().next().copied());
-
-                if let Some(wid) = target_window {
-                    for (mime_type, data) in pending {
-                        buffer_sink.push_window_event(
-                            WindowEvent::Dnd(DndWindowEvent::DataReceived { mime_type, data }),
-                            wid,
-                        );
-                    }
-                }
-            }
-        });
-
         // Push the events directly from the window.
         self.with_state(|state| {
             buffer_sink.append(&mut state.window_events_sink.lock().unwrap());
@@ -592,13 +565,16 @@ impl<T: 'static> EventLoop<T> {
         }
 
         // Handle non-synthetic events.
-        self.with_state(|state| {
-            buffer_sink.append(&mut state.events_sink);
-        });
-        for event in buffer_sink.drain() {
-            let event = event.map_nonuser_event().unwrap();
-            callback(event, &self.window_target);
-        }
+        tell_windows(
+            self,
+            |event_loop| {
+                event_loop.with_state(|state| (&mut state.dnd_session, &mut state.events_sink))
+            },
+            &mut buffer_sink,
+            |event_loop, event| {
+                callback(event.map_nonuser_event().unwrap(), &event_loop.window_target)
+            },
+        );
 
         // Collect the window ids
         self.with_state(|state| {
@@ -611,6 +587,7 @@ impl<T: 'static> EventLoop<T> {
                 if window_requests.get(window_id).unwrap().take_closed() {
                     mem::drop(window_requests.remove(window_id));
                     mem::drop(state.windows.get_mut().remove(window_id));
+                    state.dnd_session.shared_offer.lock().unwrap().window_closed(*window_id);
                     return Some(WindowEvent::Destroyed);
                 }
 
@@ -649,7 +626,7 @@ impl<T: 'static> EventLoop<T> {
         callback(Event::AboutToWait, &self.window_target);
 
         // Update the window frames and schedule redraws.
-        let mut wake_up = false;
+        let mut wake_up = self.with_state(|state| state.dnd_session.end_turn(&state.events_sink));
         for window_id in window_ids.drain(..) {
             wake_up |= self.with_state(|state| match state.windows.get_mut().get_mut(&window_id) {
                 Some(window) => {

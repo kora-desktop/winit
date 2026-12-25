@@ -514,13 +514,21 @@ pub trait WindowExtWayland {
     ///
     /// Call this after processing `DndWindowEvent::Drop` to tell the source
     /// the transfer is complete. Required for the drag to finalize properly.
+    ///
+    /// The source hears of it once the data asked for in the same turn, before or after this
+    /// call, was handed over.
     fn dnd_finish(&self);
 
     /// Request data from the current DnD offer for the specified MIME type.
     ///
     /// Call this after receiving `DndWindowEvent::Drop` to retrieve the actual
     /// data from the drag source. The data will be delivered via a
-    /// `DndWindowEvent::DataReceived` event.
+    /// `DndWindowEvent::DataReceived` event, which every call is answered with once: with empty
+    /// data when none came, as from a source that hangs.
+    ///
+    /// The window goes on meanwhile: `DndWindowEvent::Leave` and pointer events come between a
+    /// drop and its data, so remember where the drop landed. Another drag that comes over the
+    /// window ends the wait: the answer comes before its `DndWindowEvent::Enter`.
     ///
     /// # Arguments
     /// * `mime_type` - The MIME type to request (must be one of the types offered in the

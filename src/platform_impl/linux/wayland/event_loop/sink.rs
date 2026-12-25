@@ -2,7 +2,7 @@
 
 use std::vec::Drain;
 
-use crate::event::{DeviceEvent, DeviceId as RootDeviceId, Event, WindowEvent};
+use crate::event::{DeviceEvent, DeviceId as RootDeviceId, DndWindowEvent, Event, WindowEvent};
 use crate::platform_impl::platform::DeviceId as PlatformDeviceId;
 use crate::window::WindowId as RootWindowId;
 
@@ -39,6 +39,24 @@ impl EventSink {
     #[inline]
     pub fn push_window_event(&mut self, event: WindowEvent, window_id: WindowId) {
         self.window_events.push(Event::WindowEvent { event, window_id: RootWindowId(window_id) });
+    }
+
+    /// Keeps the events up to a drag that comes over a window right after another was dropped,
+    /// and returns the rest: the window answers for the drop first, which it does once it was
+    /// told all there is, so what it asks for then is not the next drag's.
+    pub fn hold_next_drag(&mut self) -> Vec<Event<()>> {
+        let mut dropped = false;
+        let next = self.window_events.iter().position(|event| match event {
+            Event::WindowEvent { event: WindowEvent::Dnd(DndWindowEvent::Drop), .. } => {
+                dropped = true;
+                false
+            },
+            Event::WindowEvent {
+                event: WindowEvent::Dnd(DndWindowEvent::Enter { .. }), ..
+            } => dropped,
+            _ => false,
+        });
+        next.map_or_else(Vec::new, |next| self.window_events.split_off(next))
     }
 
     #[inline]
