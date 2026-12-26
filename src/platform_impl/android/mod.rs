@@ -24,7 +24,7 @@ use crate::event::{self, Force, InnerSizeWriter, StartCause};
 use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
 use crate::keyboard::{Key, KeyLocation, NamedKey};
 use crate::platform::pump_events::PumpStatus;
-use crate::platform_impl::android_reopen::{ReopenOnTap, SLOP};
+use crate::platform_impl::android_reopen::{PutAway, ReopenOnTap, SLOP};
 use crate::platform_impl::android_resample::{
     is_touchscreen, resampling, Finger, Resampler, Sample,
 };
@@ -52,6 +52,9 @@ static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
 static IME_DISABLED: AtomicBool = AtomicBool::new(false);
 /// Set while the app asks for the soft keyboard, whether or not it is on screen.
 static KEYBOARD_WANTED: AtomicBool = AtomicBool::new(false);
+/// Set from when the person leaves with the soft keyboard put away until they touch the window or
+/// press a key: a field that has the focus still does not bring it up.
+static KEYBOARD_STAYS_AWAY: AtomicBool = AtomicBool::new(false);
 /// Whether the app wants moves placed for its frames: 0 when it did not say, 1 no, 2 yes; see
 /// `set_touch_resampling`.
 static TOUCH_RESAMPLING: AtomicU8 = AtomicU8::new(0);
@@ -211,6 +214,7 @@ pub struct EventLoop<T: 'static> {
     ignore_volume_keys: bool,
     combining_accent: Option<char>,
     reopen_on_tap: ReopenOnTap,
+    keyboard_put_away: PutAway,
     resampler: Resampler,
     forced_resampling: Option<bool>,
     // The theme the app was last told.
@@ -288,6 +292,7 @@ impl<T: 'static> EventLoop<T> {
             ignore_volume_keys: attributes.ignore_volume_keys,
             combining_accent: None,
             reopen_on_tap: ReopenOnTap::default(),
+            keyboard_put_away: PutAway::default(),
             resampler: Resampler::default(),
             forced_resampling: vsync::forced_resampling(),
             theme: system_theme(android_app),
@@ -342,6 +347,8 @@ impl<T: 'static> EventLoop<T> {
                 },
                 MainEvent::LostFocus => {
                     HAS_FOCUS.store(false, Ordering::Relaxed);
+                    let put_away = self.keyboard_put_away.left(Instant::now());
+                    KEYBOARD_STAYS_AWAY.store(put_away, Ordering::Relaxed);
                     callback(
                         event::Event::WindowEvent {
                             window_id: window::WindowId(WindowId),
@@ -414,7 +421,13 @@ impl<T: 'static> EventLoop<T> {
                     self.window_target.p.exit();
                 },
                 // The safe area moved; apps read it again on resize, as in later winit.
-                MainEvent::InsetsChanged { .. } => resized = true,
+                MainEvent::InsetsChanged { .. } => {
+                    resized = true;
+                    if KEYBOARD_WANTED.load(Ordering::Relaxed) {
+                        let shown = insets::keyboard(&self.android_app);
+                        self.keyboard_put_away.seen(shown, Instant::now());
+                    }
+                },
                 unknown => {
                     trace!("Unknown MainEvent {unknown:?} (ignored)");
                 },
@@ -506,6 +519,9 @@ impl<T: 'static> EventLoop<T> {
     where
         F: FnMut(event::Event<T>, &RootAEL),
     {
+        if matches!(event, InputEvent::MotionEvent(_) | InputEvent::KeyEvent(_)) {
+            KEYBOARD_STAYS_AWAY.store(false, Ordering::Relaxed);
+        }
         let mut input_status = InputStatus::Handled;
         let resampled = matches!(event, InputEvent::MotionEvent(motion) if self.resamples(motion));
         if !resampled {
@@ -1231,7 +1247,9 @@ impl Window {
         IME_DISABLED.store(!allowed, Ordering::Relaxed);
         KEYBOARD_WANTED.store(allowed, Ordering::Relaxed);
         if allowed {
-            self.app.show_soft_input(false);
+            if !KEYBOARD_STAYS_AWAY.load(Ordering::Relaxed) {
+                self.app.show_soft_input(false);
+            }
         } else {
             self.app.hide_soft_input(false);
             // The next input starts empty. The keyboard applies this later on its own thread

@@ -14,16 +14,23 @@ pub(crate) fn read(app: &AndroidApp) -> Option<Insets> {
 /// Whether the soft keyboard is on screen. Before Android 11 the system does not say, which
 /// counts as hidden: showing a keyboard that is already there changes nothing to see.
 pub(crate) fn keyboard_shown(app: &AndroidApp) -> bool {
+    keyboard(app).unwrap_or(false)
+}
+
+/// Whether the soft keyboard is on screen, where the system says.
+pub(crate) fn keyboard(app: &AndroidApp) -> Option<bool> {
     with_activity(app, |env, activity, sdk| {
         let insets = root_insets(env, activity)?;
         if sdk < 30 || insets.is_null() {
-            return Ok(false);
+            return Ok(None);
         }
         let types = jni_str!("android/view/WindowInsets$Type");
         let ime = env.call_static_method(types, jni_str!("ime"), jni_sig!("()I"), &[])?.i()?;
-        env.call_method(&insets, jni_str!("isVisible"), jni_sig!("(I)Z"), &[JValue::Int(ime)])?.z()
+        env.call_method(&insets, jni_str!("isVisible"), jni_sig!("(I)Z"), &[JValue::Int(ime)])?
+            .z()
+            .map(Some)
     })
-    .unwrap_or(false)
+    .flatten()
 }
 
 fn with_activity<R>(
