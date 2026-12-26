@@ -85,6 +85,7 @@ changelog entry.
 
 ### Fixed
 
+- On Android, a soft keyboard the user put away stays away when they leave the app and come back.
 - On Android, a tap in a focused text field brings the soft keyboard back after Back, a gesture
   or another app hid it.
 - On iOS, close the edit menu when the field's text moves or the user types, and open it when a
