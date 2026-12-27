@@ -112,6 +112,7 @@ changelog entry.
   dragged.
 - On Wayland, a drop that the window refuses, or leaves as it is for ten seconds, is given back, so
   its source no longer waits for its end.
+- On Wayland, a finger put down right after a drag was asked for is not cancelled with the drag's.
 - On Wayland, what the Wayland library reports goes to the log. It was printed to stderr, and the app
   crashed where nobody reads that any more, as at the end of a session.
 - On Wayland, a finger moves and resizes a window that a mouse was used on before, and opens its menu

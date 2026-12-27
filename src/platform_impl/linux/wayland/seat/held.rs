@@ -25,6 +25,13 @@ impl<T: PartialEq> Held<T> {
         self.0.retain(|(held, _)| held != what);
     }
 
+    pub fn held(&self) -> impl Iterator<Item = T> + '_
+    where
+        T: Copy,
+    {
+        self.0.iter().map(|(held, _)| *held)
+    }
+
     /// Nothing is held any more: the compositor took it for something else, such as a drag.
     pub fn clear(&mut self) {
         self.0.clear();
