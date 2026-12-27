@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::os::unix::io::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::io::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -58,7 +58,7 @@ pub struct DndSourceData {
     /// MIME types offered by this source.
     pub mime_types: Vec<String>,
     /// Pre-serialized data for each MIME type (parallel to `mime_types`).
-    pub data: Vec<Vec<u8>>,
+    pub data: Arc<[Vec<u8>]>,
 }
 
 /// What the source of a drag may take to give its data, which some make only once it is asked
@@ -75,6 +75,10 @@ struct Limits {
 
 const LIMITS: Limits =
     Limits { silence: Duration::from_secs(30), time: Duration::from_secs(120), bytes: 256 << 20 };
+
+/// How long whoever takes our drag may read nothing of its data. It is not told when we give up, so
+/// it is long.
+const READER_SILENCE: Duration = Duration::from_secs(300);
 
 /// What a window is told of a drag.
 type Told = (WindowId, DndWindowEvent);
@@ -364,6 +368,47 @@ fn read_to_end(from: &OwnedFd, limits: Limits, wanted: impl Fn() -> bool) -> io:
         }
         heard = Instant::now();
     }
+}
+
+/// Gives `data[index]` to whoever takes our drag, through the pipe `to`. It reads that at its own
+/// pace, or never, so what the pipe does not hold is written on a thread of its own.
+fn give(to: OwnedFd, data: Arc<[Vec<u8>]>, index: usize) -> io::Result<()> {
+    rustix::io::ioctl_fionbio(&to, true)?;
+    let began = write_to(&to, &data[index], Duration::ZERO)?;
+    if began == data[index].len() {
+        return Ok(());
+    }
+    let thread = std::thread::Builder::new().name("winit-dnd".into());
+    thread.spawn(move || {
+        let left = &data[index][began..];
+        match write_to(&to, left, READER_SILENCE) {
+            Ok(written) if written == left.len() => {},
+            ended => tracing::warn!(?ended, all = left.len(), "DnD: not all data was taken"),
+        }
+    })?;
+    Ok(())
+}
+
+/// Writes `data` to `to`, which does not block, until it takes no more for the time of `silence`.
+/// Returns how much it took.
+fn write_to(to: &OwnedFd, data: &[u8], silence: Duration) -> io::Result<usize> {
+    let wait = silence.as_millis().try_into().unwrap_or(i32::MAX);
+    let mut written = 0;
+    while written < data.len() {
+        match rustix::io::write(to, &data[written..]) {
+            Ok(more) => written += more,
+            Err(rustix::io::Errno::INTR) => {},
+            Err(rustix::io::Errno::AGAIN) => {
+                match poll(&mut [PollFd::new(to, PollFlags::OUT)], wait) {
+                    Ok(0) => break,
+                    Ok(_) | Err(rustix::io::Errno::INTR) => {},
+                    Err(e) => return Err(e.into()),
+                }
+            },
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(written)
 }
 
 /// What a window is told of next, and what that changes once it is.
@@ -717,13 +762,9 @@ impl Dispatch<WlDataSource, DndSourceData, WinitState> for WaylandDndManager {
                 if let Some(idx) = data.mime_types.iter().position(|m| m == &mime_type) {
                     if let Some(blob) = data.data.get(idx) {
                         tracing::debug!(bytes = blob.len(), "DnD source: writing data to fd");
-                        // Write synchronously (small data).
-                        // SAFETY: We borrow the fd for the write but must NOT close it —
-                        // wayland-client owns the fd and will close it after this callback.
-                        let mut file = unsafe { std::fs::File::from_raw_fd(fd.as_raw_fd()) };
-                        let _ = std::io::Write::write_all(&mut file, blob);
-                        // Leak the File so it does NOT close the fd on drop.
-                        std::mem::forget(file);
+                        if let Err(e) = give(fd, data.data.clone(), idx) {
+                            tracing::warn!(?e, "DnD source: the data was not taken");
+                        }
                     } else {
                         tracing::error!("DnD source: no data for mime index {idx}");
                     }

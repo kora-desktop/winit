@@ -108,6 +108,8 @@ changelog entry.
 - On Wayland, `WindowExtWayland::start_drag` works for a finger too, also without a mouse, and returns
   `false` when no button or finger is held on the window: a compositor refuses such a drag without a
   word, and the app waited for its end. A finger that opened a popup that grabs starts none either.
+- On Wayland, the app no longer stands still while a program that it drags to does not read what is
+  dragged.
 - On Wayland, what the Wayland library reports goes to the log. It was printed to stderr, and the app
   crashed where nobody reads that any more, as at the end of a session.
 - On Wayland, a finger moves and resizes a window that a mouse was used on before, and opens its menu

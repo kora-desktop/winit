@@ -1977,7 +1977,8 @@ impl WindowState {
 
         // Create the data source with pre-serialized payload as user_data.
         let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
-        let payload = DndSourceData { window, mime_types: mime_types.clone(), data: data.clone() };
+        let payload =
+            DndSourceData { window, mime_types: mime_types.clone(), data: data.clone().into() };
         let source = dnd_manager.create_data_source(&self.queue_handle, payload);
 
         // Offer MIME types.
