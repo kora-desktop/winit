@@ -294,8 +294,10 @@ sctk = { package = "smithay-client-toolkit", version = "0.19.2", default-feature
     "calloop",
 ], optional = true }
 sctk-adwaita = { version = "0.10.1", default-features = false, optional = true }
+# Without `log` it prints to stderr, and panics where nobody reads that, as at sign-out.
 wayland-backend = { version = "0.3.10", default-features = false, features = [
     "client_system",
+    "log",
 ], optional = true }
 wayland-client = { version = "0.31.10", optional = true }
 wayland-protocols = { version = "0.32.8", features = [
