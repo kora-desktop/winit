@@ -2039,9 +2039,9 @@ impl WindowState {
     ///
     /// Pass `None` to reject the current drag.
     pub fn dnd_accept_mime_type(&self, mime_type: Option<&str>) {
-        let guard = self.dnd_shared_offer.lock().unwrap();
+        let mut guard = self.dnd_shared_offer.lock().unwrap();
         let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
-        if let Some(offer) = guard.hovering(window) {
+        if let Some(offer) = guard.accepting(window, mime_type.is_some()) {
             // Get the latest pointer serial for the accept call.
             let serial = self
                 .pointers

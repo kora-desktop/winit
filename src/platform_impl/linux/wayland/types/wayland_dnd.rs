@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use calloop::timer::{TimeoutAction, Timer};
 use rustix::event::{poll, PollFd, PollFlags};
 use rustix::pipe::{pipe_with, PipeFlags};
 
@@ -80,6 +81,9 @@ const LIMITS: Limits =
 /// it is long.
 const READER_SILENCE: Duration = Duration::from_secs(300);
 
+/// How long a window may leave a drop as it is before its source hears that nobody took it.
+const UNTOUCHED: Duration = Duration::from_secs(10);
+
 /// What a window is told of a drag.
 type Told = (WindowId, DndWindowEvent);
 
@@ -88,6 +92,10 @@ type Told = (WindowId, DndWindowEvent);
 struct Dropped {
     offer: WlDataOffer,
     window: WindowId,
+    since: Instant,
+    /// The window refused the drag as the last thing before the drop: the compositor had made it
+    /// by then.
+    refused: bool,
     /// The window asked for its data since the drop, so it is there to finish it.
     asked: bool,
     /// The window is done with it. The source hears so once nothing is read of it any more: one
@@ -97,6 +105,14 @@ struct Dropped {
     given: bool,
     /// The window was given all it asked for, and had its turn to finish the drop.
     settled: bool,
+}
+
+impl Dropped {
+    /// Whether the window asks the person what to do with it.
+    fn asks(&self) -> bool {
+        let data = self.offer.data::<DndOfferData>();
+        data.is_some_and(|data| data.asks.load(Ordering::Relaxed))
+    }
 }
 
 /// Data a window asked for.
@@ -121,6 +137,8 @@ struct Read {
 pub struct SharedDndOfferState {
     /// The drag over one of our windows.
     hovering: Option<(WlDataOffer, WindowId)>,
+    /// The window refused it, with the last it said.
+    refused: bool,
     /// The drops on our windows that are not finished, the oldest first.
     drops: Vec<Dropped>,
     /// What the windows asked for and were not given yet.
@@ -139,6 +157,7 @@ impl SharedDndOfferState {
         // A drop its window asked nothing of is not wanted.
         self.let_go(|drop| !drop.asked);
         self.hovering = offer.map(|offer| (offer, window));
+        self.refused = false;
         told
     }
 
@@ -158,6 +177,8 @@ impl SharedDndOfferState {
             self.drops.push(Dropped {
                 offer,
                 window,
+                since: Instant::now(),
+                refused: self.refused,
                 asked: false,
                 finished: false,
                 given: false,
@@ -202,21 +223,33 @@ impl SharedDndOfferState {
     }
 
     /// The windows did what they do about all they were told: ends the drops they are done with,
-    /// and those that gave nothing of what was asked.
+    /// those they refused, and those that gave nothing of what was asked.
     fn settle(&mut self) {
         let reads = &self.reads;
         self.drops.retain_mut(|drop| {
             drop.settled = !reads.iter().any(|read| read.offer.as_ref() == Some(&drop.offer));
             let failed = drop.asked && !drop.given;
-            let over = drop.settled && (drop.finished || failed);
+            let refused = drop.refused && !drop.asked;
+            let over = drop.settled && (drop.finished || failed || refused);
             if over {
-                if !failed {
+                if drop.finished && !failed {
                     drop.offer.finish();
                 }
                 drop.offer.destroy();
             }
             !over
         });
+    }
+
+    /// Ends the drops their windows left as they are for too long. Returns when to look again.
+    fn end_untouched(&mut self, now: Instant) -> Option<Duration> {
+        let left = |drop: &Dropped| UNTOUCHED.saturating_sub(now.duration_since(drop.since));
+        // Where the person is asked first, they may take their time.
+        let is_untouched = |drop: &Dropped| !drop.asked && !drop.finished && !drop.asks();
+        self.let_go(|drop| is_untouched(drop) && left(drop).is_zero());
+        let untouched = self.drops.iter().filter(|drop| is_untouched(drop));
+        // One that is still read from hears of that first.
+        untouched.map(left).filter(|left| !left.is_zero()).min()
     }
 
     /// `window` is gone, and what was dropped on it with it.
@@ -238,13 +271,18 @@ impl SharedDndOfferState {
         self.hovering.as_ref().filter(|(_, over)| *over == window).map(|(offer, _)| offer)
     }
 
+    /// The same, now that the window accepts it, or refuses it.
+    pub fn accepting(&mut self, window: WindowId, accepts: bool) -> Option<&WlDataOffer> {
+        if self.hovering(window).is_some() {
+            self.refused = !accepts;
+        }
+        self.hovering(window)
+    }
+
     /// The offer whose action `window` chooses: the drag's over it, else the last drop's if that
     /// is to be asked. Any other drop keeps the action it was made with.
     pub fn choosing(&self, window: WindowId) -> Option<&WlDataOffer> {
-        let asks = |drop: &&Dropped| {
-            let data = drop.offer.data::<DndOfferData>();
-            drop.window == window && data.is_some_and(|data| data.asks.load(Ordering::Relaxed))
-        };
+        let asks = |drop: &&Dropped| drop.window == window && drop.asks();
         self.hovering(window).or_else(|| self.drops.iter().rev().find(asks).map(|drop| &drop.offer))
     }
 
@@ -452,6 +490,12 @@ impl DndSessionState {
             },
             None => Vec::new(),
         }
+    }
+
+    /// Ends the drops no window took. Returns when to look again.
+    fn end_untouched(&mut self, now: Instant) -> Option<Duration> {
+        let untold = self.steps.iter().any(|step| matches!(step, Step::Drop));
+        self.shared_offer.lock().unwrap().end_untouched(now).or(untold.then_some(UNTOUCHED))
     }
 
     /// The windows had their turn since [`tell_windows`]. Returns whether `events` holds back a
@@ -683,6 +727,15 @@ impl Dispatch<WlDataDevice, DndDeviceData, WinitState> for WaylandDndManager {
         _conn: &Connection,
         _qhandle: &QueueHandle<WinitState>,
     ) {
+        if matches!(event, DeviceEvent::Drop) {
+            let look = Timer::from_duration(UNTOUCHED);
+            let _ = state.loop_handle.insert_source(look, |_, _, state| {
+                match state.dnd_session.end_untouched(Instant::now()) {
+                    Some(left) => TimeoutAction::ToDuration(left),
+                    None => TimeoutAction::Drop,
+                }
+            });
+        }
         if let Some((window_id, told)) = state.dnd_session.on_device_event(event) {
             state.events_sink.push_window_event(WindowEvent::Dnd(told), window_id);
         }
@@ -1113,6 +1166,61 @@ mod tests {
         assert_eq!(drag.told(), [drag.data("file:///other")]);
         assert!(drag.finishes());
         assert_eq!(drag.settled(&other_file), FINISHED);
+    }
+
+    #[test]
+    fn a_drop_that_came_before_the_refusal_is_given_back() {
+        for accepts in [true, false] {
+            let Some(mut drag) = Drag::new() else { return };
+            let (file, window) = (drag.file.clone(), drag.id());
+            drag.enters(&file);
+            drag.told();
+            for accepts in [!accepts, accepts] {
+                assert!(drag.shared().accepting(window, accepts).is_some());
+            }
+            drag.drops();
+            drag.told();
+            let expected: &[u16] = if accepts { &[] } else { &CANCELLED };
+            assert_eq!(drag.settled(&file), expected);
+        }
+    }
+
+    #[test]
+    fn a_drop_no_window_takes_is_given_back_in_time() {
+        use crate::event::dnd_action::ASK;
+        let ends = |drag: &mut Drag, seconds| {
+            drag.session.end_untouched(Instant::now() + Duration::from_secs(seconds)).is_none()
+        };
+        let Some(mut drag) = Drag::new() else { return };
+        let file = drag.file.clone();
+        drag.enters(&file);
+        drag.drops();
+        assert!(!ends(&mut drag, 11), "the window did not hear of it yet");
+        drag.told();
+        assert_eq!(drag.settled(&file), [0; 0]);
+        assert!(!ends(&mut drag, 5));
+        assert_eq!(drag.settled(&file), [0; 0]);
+        assert!(ends(&mut drag, 11));
+        assert_eq!(drag.settled(&file), CANCELLED);
+
+        // One that is asked for, or that the person is asked about, may take longer.
+        for asks_person in [false, true] {
+            let Some(mut drag) = Drag::new() else { return };
+            let file = drag.file.clone();
+            drag.enters(&file);
+            drag.drops();
+            drag.told();
+            if asks_person {
+                drag.session.on_action(&file, ASK);
+            } else {
+                let asked = drag.asks();
+                asked.gives("file:///b");
+                drag.told();
+            }
+            drag.settled(&file);
+            assert!(ends(&mut drag, 60), "there is nothing to wait for");
+            assert_eq!(drag.settled(&file), [0; 0]);
+        }
     }
 
     #[test]
