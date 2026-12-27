@@ -59,13 +59,14 @@ impl ReopenOnTap {
         tapped
     }
 
-    /// The app drew a frame. Returns whether to show the keyboard if the app still takes text.
-    pub(crate) fn drawn(&mut self) -> bool {
+    /// The app drew a frame. Returns whether to show the keyboard if the app still takes text:
+    /// not when the app says that the tap was `beside` its field.
+    pub(crate) fn drawn(&mut self, beside: bool) -> bool {
         let handled = *self == Self::Handled;
         if handled {
             *self = Self::Idle;
         }
-        handled
+        handled && !beside
     }
 }
 
@@ -145,18 +146,30 @@ mod tests {
     fn a_tap_with_the_keyboard_hidden_shows_it_once_the_app_drew() {
         let mut touch = tap(true);
         // A frame that was already due is drawn before the app has seen the tap.
-        assert!(!touch.drawn());
+        assert!(!touch.drawn(false));
         assert!(touch.handled());
         assert!(!touch.handled(), "one frame is asked for, not one a turn");
-        assert!(touch.drawn());
-        assert!(!touch.drawn());
+        assert!(touch.drawn(false));
+        assert!(!touch.drawn(false));
     }
 
     #[test]
     fn a_tap_with_the_keyboard_shown_changes_nothing() {
         let mut touch = tap(false);
         assert!(!touch.handled());
-        assert!(!touch.drawn());
+        assert!(!touch.drawn(false));
+    }
+
+    #[test]
+    fn a_tap_beside_the_field_leaves_the_keyboard_hidden_and_the_next_one_shows_it() {
+        let mut touch = tap(true);
+        assert!(touch.handled());
+        assert!(!touch.drawn(true));
+        assert!(!touch.drawn(false), "the tap is answered");
+        touch.down(10.0, 10.0);
+        touch.lifted(|| true);
+        assert!(touch.handled());
+        assert!(touch.drawn(false));
     }
 
     #[test]
@@ -184,6 +197,6 @@ mod tests {
         let mut touch = tap(true);
         touch.down(50.0, 50.0);
         assert!(!touch.handled());
-        assert!(!touch.drawn());
+        assert!(!touch.drawn(false));
     }
 }

@@ -50,6 +50,8 @@ changelog entry.
 - On Android, add `platform::android::set_touch_resampling`, which places a moving finger where it
   was 5 ms before each frame's vsync, so what follows it moves evenly. Off by default.
   `platform::android::touch_time()` tells the time each place stands for, to read speeds from.
+- On Android, add `platform::android::leave_keyboard_hidden`, for a tap that was not for the field
+  that keeps the focus: a soft keyboard the user had hidden no longer comes back with it.
 - Add `Window::set_ime_takes_files`. On iOS the edit menu then offers Paste for pictures and files,
   which arrive as `WindowEvent::DroppedFile`.
 - Add `Window::set_ime_history`, which tells whether the focused field can undo and redo. On iOS a

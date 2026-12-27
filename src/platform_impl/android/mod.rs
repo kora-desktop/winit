@@ -55,6 +55,9 @@ static KEYBOARD_WANTED: AtomicBool = AtomicBool::new(false);
 /// Set from when the person leaves with the soft keyboard put away until they touch the window or
 /// press a key: a field that has the focus still does not bring it up.
 static KEYBOARD_STAYS_AWAY: AtomicBool = AtomicBool::new(false);
+/// Set by the app when a tap was not for its text field, until the end of the next frame; see
+/// `leave_keyboard_hidden`.
+pub(crate) static TAPPED_BESIDE_FIELD: AtomicBool = AtomicBool::new(false);
 /// Whether the app wants moves placed for its frames: 0 when it did not say, 1 no, 2 yes; see
 /// `set_touch_resampling`.
 static TOUCH_RESAMPLING: AtomicU8 = AtomicU8::new(0);
@@ -493,7 +496,8 @@ impl<T: 'static> EventLoop<T> {
                 if let Some(vsync) = &self.vsync {
                     vsync.redraw_ended();
                 }
-                if self.reopen_on_tap.drawn() && KEYBOARD_WANTED.load(Ordering::Relaxed) {
+                let beside = TAPPED_BESIDE_FIELD.swap(false, Ordering::Relaxed);
+                if self.reopen_on_tap.drawn(beside) && KEYBOARD_WANTED.load(Ordering::Relaxed) {
                     self.android_app.show_soft_input(false);
                 }
             }

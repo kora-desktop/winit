@@ -105,6 +105,19 @@ pub fn set_fast_while_touched(allowed: bool) {
     let _ = allowed;
 }
 
+/// Tells that the tap being handled was not for the text field that has the focus: a soft keyboard
+/// that the user had hidden then stays hidden, where a tap brings it back otherwise.
+///
+/// For an app that keeps a field focused after a tap elsewhere, such as beside a dialog. Call it
+/// by the end of the first [`WindowEvent::RedrawRequested`] after the finger lifted, on every such
+/// tap. One that is shown stays.
+///
+/// [`WindowEvent::RedrawRequested`]: crate::event::WindowEvent::RedrawRequested
+pub fn leave_keyboard_hidden() {
+    #[cfg(android_platform)]
+    crate::platform_impl::TAPPED_BESIDE_FIELD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Places a moving finger where it was 5 ms before the vsync of each frame, as Android does for
 /// its own views, instead of wherever its newest move has it when the frame begins. What follows
 /// the finger then moves evenly, for up to a few milliseconds more delay. Off by default.
