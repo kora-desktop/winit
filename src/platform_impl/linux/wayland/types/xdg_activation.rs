@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Weak;
 
 use sctk::reexports::client::globals::{BindError, GlobalList};
+use sctk::reexports::client::protocol::wl_seat::WlSeat;
 use sctk::reexports::client::protocol::wl_surface::WlSurface;
 use sctk::reexports::client::{delegate_dispatch, Connection, Dispatch, Proxy, QueueHandle};
 use sctk::reexports::protocols::xdg::activation::v1::client::xdg_activation_token_v1::{
@@ -89,6 +90,23 @@ impl Dispatch<XdgActivationTokenV1, XdgActivationTokenData, WinitState> for XdgA
 
         proxy.destroy();
     }
+}
+
+/// Asks for a token to be passed on, for the window with `surface`. With the last `press` on it,
+/// the compositor lets what gets the token come to the front from another desktop too.
+pub fn ask_for_token(
+    xdg_activation: &XdgActivationV1,
+    queue_handle: &QueueHandle<WinitState>,
+    surface: &WlSurface,
+    press: Option<(WlSeat, u32)>,
+    data: XdgActivationTokenData,
+) {
+    let token = xdg_activation.get_activation_token(queue_handle, data);
+    if let Some((seat, serial)) = press {
+        token.set_serial(serial, &seat);
+    }
+    token.set_surface(surface);
+    token.commit();
 }
 
 /// The data associated with the activation request.

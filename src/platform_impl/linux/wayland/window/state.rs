@@ -257,6 +257,9 @@ pub struct WindowState {
     /// Seat + serial of the most recent `wl_touch.down` on this surface.
     last_touch_down: Option<(WlSeat, u32)>,
 
+    /// The last click of the pointer that left last.
+    last_click: Option<(WlSeat, u32)>,
+
     /// The fingers that are down on this window.
     fingers: Held<i32>,
 
@@ -341,6 +344,7 @@ impl WindowState {
             seat_focus: Default::default(),
             has_pending_move: None,
             last_touch_down: None,
+            last_click: None,
             fingers: Held::default(),
             fingers_taken: Vec::new(),
             ime_allowed: false,
@@ -623,13 +627,7 @@ impl WindowState {
     /// The last press of a finger and of each pointer.
     fn last_presses(&self) -> Vec<(WlSeat, u32)> {
         let mut last: Vec<_> = self.last_touch_down.clone().into_iter().collect();
-        self.apply_on_pointer(|_, data| {
-            let serial = data.latest_button_serial();
-            // None yet.
-            if serial != 0 {
-                last.push((data.seat().clone(), serial));
-            }
-        });
+        self.apply_on_pointer(|_, data| last.extend(last_click(data)));
         last
     }
 
@@ -644,6 +642,13 @@ impl WindowState {
     pub fn popup_press(&self) -> Option<(WlSeat, u32)> {
         let held = self.held_button().or_else(|| self.held_finger());
         press_to_ask_with(held, self.last_presses().into_iter().chain(self.last_key_press.clone()))
+    }
+
+    /// The last thing the person did here, with a button, a finger or a key. A click counts though
+    /// the pointer is gone since.
+    pub fn last_press(&self) -> Option<(WlSeat, u32)> {
+        let before = [&self.last_key_press, &self.last_click].into_iter().flatten().cloned();
+        newest(self.last_presses().into_iter().chain(before))
     }
 
     /// A popup has the pointer's grab now, with a press of this window. A drag that a finger
@@ -852,6 +857,9 @@ impl WindowState {
 
     /// Pointer has left the top-level.
     pub fn pointer_left(&mut self, removed: Weak<ThemedPointer<WinitPointerData>>) {
+        if let Some(pointer) = removed.upgrade() {
+            self.last_click = last_click(pointer.pointer().winit_data()).or(self.last_click.take());
+        }
         let mut new_pointers = Vec::new();
         for pointer in self.pointers.drain(..) {
             if let Some(pointer) = pointer.upgrade() {
@@ -2239,6 +2247,13 @@ impl From<ResizeDirection> for XdgResizeEdge {
             ResizeDirection::South => XdgResizeEdge::Bottom,
         }
     }
+}
+
+/// The last press or release of a pointer's button on one of our windows.
+fn last_click(data: &WinitPointerData) -> Option<(WlSeat, u32)> {
+    let serial = data.latest_button_serial();
+    // None yet.
+    (serial != 0).then(|| (data.seat().clone(), serial))
 }
 
 // NOTE: Rust doesn't allow `From<Option<Theme>>`.
