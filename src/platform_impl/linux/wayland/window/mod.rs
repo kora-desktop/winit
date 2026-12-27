@@ -35,7 +35,7 @@ use crate::window::{
 use super::event_loop::sink::EventSink;
 use super::output::MonitorHandle;
 use super::state::WinitState;
-use super::types::xdg_activation::XdgActivationTokenData;
+use super::types::xdg_activation::{ask_for_token, XdgActivationTokenData};
 use super::types::xdg_toplevel_icon::WindowToplevelIcon;
 use super::{ActiveEventLoop, WaylandError, WindowId};
 
@@ -917,10 +917,9 @@ impl Window {
 
         let serial = AsyncRequestSerial::get();
 
+        let press = self.window_state.lock().unwrap().last_press();
         let data = XdgActivationTokenData::Obtain((self.window_id, serial));
-        let xdg_activation_token = xdg_activation.get_activation_token(&self.queue_handle, data);
-        xdg_activation_token.set_surface(self.surface());
-        xdg_activation_token.commit();
+        ask_for_token(xdg_activation, &self.queue_handle, self.surface(), press, data);
 
         Ok(serial)
     }

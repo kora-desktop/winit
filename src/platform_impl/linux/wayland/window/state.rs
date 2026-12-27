@@ -257,11 +257,14 @@ pub struct WindowState {
     /// Seat + serial of the most recent `wl_touch.down` on this surface.
     last_touch_down: Option<(WlSeat, u32)>,
 
+    /// The last click of the pointer that left last.
+    last_click: Option<(WlSeat, u32)>,
+
     /// The fingers that are down on this window.
     fingers: Held<i32>,
 
-    /// Whether a drag took them, and the app was not told yet.
-    fingers_taken: bool,
+    /// Those that a drag took, until the app is told or they are lifted.
+    fingers_taken: Vec<i32>,
 
     /// The underlying SCTK window.
     pub window: ShellWindow,
@@ -341,8 +344,9 @@ impl WindowState {
             seat_focus: Default::default(),
             has_pending_move: None,
             last_touch_down: None,
+            last_click: None,
             fingers: Held::default(),
-            fingers_taken: false,
+            fingers_taken: Vec::new(),
             ime_allowed: false,
             ime_purpose: ImePurpose::Normal,
             ime_cursor_area: None,
@@ -623,13 +627,7 @@ impl WindowState {
     /// The last press of a finger and of each pointer.
     fn last_presses(&self) -> Vec<(WlSeat, u32)> {
         let mut last: Vec<_> = self.last_touch_down.clone().into_iter().collect();
-        self.apply_on_pointer(|_, data| {
-            let serial = data.latest_button_serial();
-            // None yet.
-            if serial != 0 {
-                last.push((data.seat().clone(), serial));
-            }
-        });
+        self.apply_on_pointer(|_, data| last.extend(last_click(data)));
         last
     }
 
@@ -646,6 +644,13 @@ impl WindowState {
         press_to_ask_with(held, self.last_presses().into_iter().chain(self.last_key_press.clone()))
     }
 
+    /// The last thing the person did here, with a button, a finger or a key. A click counts though
+    /// the pointer is gone since.
+    pub fn last_press(&self) -> Option<(WlSeat, u32)> {
+        let before = [&self.last_key_press, &self.last_click].into_iter().flatten().cloned();
+        newest(self.last_presses().into_iter().chain(before))
+    }
+
     /// A popup has the pointer's grab now, with a press of this window. A drag that a finger
     /// asked for with it would become the pointer's, and its lift would not end it.
     pub fn popup_grabbed(&mut self) {
@@ -659,9 +664,11 @@ impl WindowState {
 
     pub fn finger_up(&mut self, id: i32) {
         self.fingers.release(&id);
+        // The next one with that number is another.
+        self.fingers_taken.retain(|taken| *taken != id);
     }
 
-    pub fn take_fingers_taken(&mut self) -> bool {
+    pub fn take_fingers_taken(&mut self) -> Vec<i32> {
         std::mem::take(&mut self.fingers_taken)
     }
 
@@ -850,6 +857,9 @@ impl WindowState {
 
     /// Pointer has left the top-level.
     pub fn pointer_left(&mut self, removed: Weak<ThemedPointer<WinitPointerData>>) {
+        if let Some(pointer) = removed.upgrade() {
+            self.last_click = last_click(pointer.pointer().winit_data()).or(self.last_click.take());
+        }
         let mut new_pointers = Vec::new();
         for pointer in self.pointers.drain(..) {
             if let Some(pointer) = pointer.upgrade() {
@@ -1971,13 +1981,16 @@ impl WindowState {
             return (false, mime_types, data);
         };
         // The compositor keeps it from here on, and does not say when it is let go of.
-        self.fingers_taken = self.fingers.serial() == Some(serial);
+        if self.fingers.serial() == Some(serial) {
+            self.fingers_taken.extend(self.fingers.held());
+        }
         self.apply_on_pointer(|_, data| data.let_go());
         self.fingers.clear();
 
         // Create the data source with pre-serialized payload as user_data.
         let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
-        let payload = DndSourceData { window, mime_types: mime_types.clone(), data: data.clone() };
+        let payload =
+            DndSourceData { window, mime_types: mime_types.clone(), data: data.clone().into() };
         let source = dnd_manager.create_data_source(&self.queue_handle, payload);
 
         // Offer MIME types.
@@ -2038,9 +2051,9 @@ impl WindowState {
     ///
     /// Pass `None` to reject the current drag.
     pub fn dnd_accept_mime_type(&self, mime_type: Option<&str>) {
-        let guard = self.dnd_shared_offer.lock().unwrap();
+        let mut guard = self.dnd_shared_offer.lock().unwrap();
         let window = crate::platform_impl::wayland::make_wid(self.window.wl_surface());
-        if let Some(offer) = guard.hovering(window) {
+        if let Some(offer) = guard.accepting(window, mime_type.is_some()) {
             // Get the latest pointer serial for the accept call.
             let serial = self
                 .pointers
@@ -2234,6 +2247,13 @@ impl From<ResizeDirection> for XdgResizeEdge {
             ResizeDirection::South => XdgResizeEdge::Bottom,
         }
     }
+}
+
+/// The last press or release of a pointer's button on one of our windows.
+fn last_click(data: &WinitPointerData) -> Option<(WlSeat, u32)> {
+    let serial = data.latest_button_serial();
+    // None yet.
+    (serial != 0).then(|| (data.seat().clone(), serial))
 }
 
 // NOTE: Rust doesn't allow `From<Option<Theme>>`.

@@ -130,11 +130,11 @@ impl WinitState {
     /// Tells of the fingers that a drag took as cancelled. Whatever the compositor still says of
     /// them, such as where the drag is, is not for the widgets under them.
     pub fn let_go_of_taken_fingers(&mut self) {
-        let windows = self.windows.get_mut().iter();
-        let taken: Vec<_> = windows
-            .filter(|(_, window)| window.lock().unwrap().take_fingers_taken())
-            .map(|(id, _)| *id)
-            .collect();
+        let mut taken = Vec::new();
+        for (window, state) in self.windows.get_mut() {
+            let fingers = state.lock().unwrap().take_fingers_taken();
+            taken.extend(fingers.into_iter().map(|finger| (*window, finger)));
+        }
         if taken.is_empty() {
             return;
         }
@@ -142,7 +142,7 @@ impl WinitState {
         let mut points = Vec::new();
         for seat in self.seats.values_mut() {
             seat.touch_map.retain(|id, point| {
-                let is_taken = taken.contains(&point.window);
+                let is_taken = taken.contains(&(point.window, *id));
                 points.extend(is_taken.then_some((*id, *point)));
                 !is_taken
             });

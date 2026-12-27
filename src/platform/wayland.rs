@@ -548,6 +548,9 @@ pub trait WindowExtWayland {
     /// drop and its data, so remember where the drop landed. Another drag that comes over the
     /// window ends the wait: the answer comes before its `DndWindowEvent::Enter`.
     ///
+    /// A drop that is neither asked for nor finished within ten seconds is given back, unless its
+    /// action is to ask the person.
+    ///
     /// # Arguments
     /// * `mime_type` - The MIME type to request (must be one of the types offered in the
     ///   `DndWindowEvent::Enter` event).

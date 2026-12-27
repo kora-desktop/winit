@@ -1,9 +1,15 @@
 //! Presses and answers as a compositor sends them, and the requests it gets for them.
 
 use std::cell::{Cell, RefCell};
-use std::io::{ErrorKind, Read, Write};
+use std::fs::File;
+use std::io::{ErrorKind, IoSlice, Read, Write};
+use std::os::unix::io::AsFd;
 use std::os::unix::net::UnixStream;
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 
 use sctk::reexports::calloop_wayland_source::WaylandSource;
 use sctk::reexports::client::globals::registry_queue_init;
@@ -12,20 +18,22 @@ use sctk::shell::xdg::window::WindowDecorations;
 
 use crate::dpi::{LogicalPosition, LogicalSize};
 use crate::event::{Event, MouseScrollDelta, TouchPhase, WindowEvent};
-use crate::event_loop::ControlFlow;
+use crate::event_loop::{AsyncRequestSerial, ControlFlow};
 use crate::platform_impl::wayland::event_loop::ActiveEventLoop;
 use crate::platform_impl::wayland::make_wid;
 use crate::platform_impl::wayland::state::WinitState;
+use crate::platform_impl::wayland::types::xdg_activation::{ask_for_token, XdgActivationTokenData};
 use crate::platform_impl::wayland::types::xdg_popup::{PopupEvent, PopupId, PopupSettings};
 use crate::platform_impl::wayland::window::{ShellWindow, WindowState};
 use crate::window::{ResizeDirection, WindowId};
 
-const GLOBALS: [(&str, u32); 6] = [
+const GLOBALS: [(&str, u32); 7] = [
     ("wl_compositor", 4),
     ("wl_shm", 1),
     ("wl_seat", 5),
     ("wl_data_device_manager", 3),
     ("xdg_wm_base", 3),
+    ("xdg_activation_v1", 1),
     // Without it the cursor's pictures are read from the disk.
     ("wp_cursor_shape_manager_v1", 1),
 ];
@@ -150,6 +158,10 @@ impl Desk {
 
     fn hears(&mut self, object: u32, opcode: u32, arguments: &[u32]) {
         send(&mut self.server, object, opcode, arguments);
+        self.dispatches();
+    }
+
+    fn dispatches(&mut self) {
         let mut source = self.target.wayland_dispatcher.as_source_mut();
         source.queue().blocking_dispatch(&mut self.target.state.borrow_mut()).unwrap();
     }
@@ -266,6 +278,35 @@ impl Desk {
             at = next;
         }
         requests
+    }
+
+    /// The serial a token for another app is asked with.
+    fn asks_for_token(&mut self) -> Option<u32> {
+        self.requests();
+        {
+            let state = self.target.state.borrow();
+            let activation = state.xdg_activation.as_ref().unwrap().global();
+            let id = self.id();
+            let window = self.window();
+            let data = XdgActivationTokenData::Obtain((id, AsyncRequestSerial::get()));
+            let surface = window.window.wl_surface();
+            ask_for_token(
+                activation,
+                &self.target.queue_handle,
+                surface,
+                window.last_press(),
+                data,
+            );
+        }
+        // The request for the token names the object the others are of.
+        let requests = self.requests();
+        let of_token = |opcode| {
+            let mut asked = requests.iter().filter(|asked| asked.0 == requests[0].2[0]);
+            asked.find(|asked| asked.1 == opcode)
+        };
+        assert_eq!(of_token(2).unwrap().2, [self.surface]);
+        assert!(of_token(3).is_some(), "it is committed");
+        of_token(0).map(|asked| asked.2[0])
     }
 
     /// The serial the compositor is asked with, or none where it is not asked.
@@ -595,6 +636,91 @@ fn a_drag_takes_its_finger_from_the_app() {
     desk.target.state.borrow_mut().let_go_of_taken_fingers();
     desk.finger_up(0, 22);
     assert_eq!(window_told(&desk), [(0, Started, at), (0, TouchPhase::Ended, at)]);
+}
+
+#[test]
+fn a_drag_takes_no_finger_that_came_after_it() {
+    use TouchPhase::{Ended, Started};
+    let Some(mut desk) = Desk::new(TOUCH) else { return };
+    desk.finger_down(0, 7);
+    assert!(desk.asks(Way::Drag).is_some());
+    // The app drew meanwhile, and the finger that asked is gone, with a new one in its place.
+    desk.finger_up(0, 8);
+    desk.finger_down(0, 9);
+    desk.target.state.borrow_mut().let_go_of_taken_fingers();
+    desk.finger_up(0, 10);
+    let at = (5., 5.);
+    assert_eq!(window_told(&desk), [
+        (0, Started, at),
+        (0, Ended, at),
+        (0, Started, at),
+        (0, Ended, at)
+    ]);
+}
+
+#[test]
+fn a_drag_waits_for_nobody_who_does_not_read_it() {
+    let Some(mut desk) = Desk::new(POINTER) else { return };
+    desk.mouse_enters(5);
+    desk.button(LEFT, true, 7);
+    desk.requests();
+    let picture = vec![7; 1 << 20];
+    let mime_type = "image/png";
+    let started = desk.window().start_drag(vec![mime_type.into()], 1, vec![picture.clone()], None);
+    assert!(started.0);
+    let device = desk.device;
+    let mut requests = desk.requests().into_iter();
+    let source = requests.find(|asked| (asked.0, asked.1) == (device, 0)).unwrap().2[0];
+
+    let (read, write) = rustix::pipe::pipe().unwrap();
+    let arguments = string(mime_type);
+    let size = 8 + 4 * arguments.len() as u32;
+    let words = [source, (size << 16) | 1].into_iter().chain(arguments);
+    let bytes: Vec<_> = words.flat_map(|word| word.to_ne_bytes()).collect();
+    let (fds, mut space) = ([write.as_fd()], [0; rustix::cmsg_space!(ScmRights(1))]);
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
+    let bytes = [IoSlice::new(&bytes)];
+    sendmsg(&desk.server, &bytes, &mut control, SendFlags::empty()).unwrap();
+    drop(write);
+
+    let (goes_on, went_on) = channel();
+    let reader = std::thread::spawn(move || {
+        let went_on = went_on.recv_timeout(Duration::from_secs(20)).is_ok();
+        let mut data = Vec::new();
+        File::from(read).read_to_end(&mut data).unwrap();
+        (went_on, data)
+    });
+    desk.dispatches();
+    goes_on.send(()).unwrap();
+    let (went_on, data) = reader.join().unwrap();
+    assert!(went_on, "the app stood still until it was read");
+    assert!(data == picture, "{} bytes came", data.len());
+}
+
+#[test]
+fn a_token_is_asked_for_with_the_last_press() {
+    let Some(mut desk) = Desk::new(POINTER | KEYBOARD | TOUCH) else { return };
+    assert_eq!(desk.asks_for_token(), None, "nobody pressed anything");
+    desk.finger_down(0, 3);
+    assert_eq!(desk.asks_for_token(), Some(3));
+    desk.mouse_enters(5);
+    desk.button(LEFT, true, 7);
+    desk.button(LEFT, false, 8);
+    assert_eq!(desk.asks_for_token(), Some(8), "though the finger is still down");
+    desk.mouse_leaves(9);
+    assert_eq!(desk.asks_for_token(), Some(8), "the answer took a while");
+    desk.keys_go_to(desk.surface, 10);
+    desk.key(11);
+    assert_eq!(desk.asks_for_token(), Some(11));
+    // A click on a row of a menu.
+    let popup = desk.opens_popup();
+    let row = desk.popup_surface(popup);
+    desk.mouse(0, &[13, row, 5 << 8, 5 << 8]);
+    desk.button(LEFT, true, 14);
+    desk.button(LEFT, false, 15);
+    desk.mouse(1, &[16, row]);
+    assert_eq!(desk.asks_for_token(), Some(15));
 }
 
 #[test]
