@@ -1319,15 +1319,15 @@ impl WindowState {
     /// Remove seat focus from the window.
     #[inline]
     pub fn remove_seat_focus(&mut self, seat: &ObjectId) {
+        // It goes on listening for one press more: a menu left open closes with that.
         self.seat_focus.remove(seat);
-        self.listen_for_presses_away();
     }
 
     /// Asks to hear of the next press elsewhere while the window has the keyboard: one window a
     /// press, not all of them.
     pub fn listen_for_presses_away(&self) {
-        if let Some(press_away) = &self.press_away {
-            press_away.listen(self.has_focus());
+        if let Some(press_away) = self.press_away.as_ref().filter(|_| self.has_focus()) {
+            press_away.listen();
         }
     }
 

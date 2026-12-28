@@ -50,19 +50,15 @@ impl PressAwayManager {
     }
 }
 
-/// Told of one press at a time, and only while the window has the keyboard.
+/// Told of one press at a time while the window has the keyboard, and of one after it.
 #[derive(Debug)]
 pub struct PressAway {
     controller: ZcosmicLayerSurfaceDismissV1,
 }
 
 impl PressAway {
-    pub fn listen(&self, listen: bool) {
-        if listen {
-            self.controller.arm();
-        } else {
-            self.controller.disarm();
-        }
+    pub fn listen(&self) {
+        self.controller.arm();
     }
 
     #[cfg(test)]

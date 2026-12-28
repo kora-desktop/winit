@@ -48,7 +48,6 @@ const TOUCH: u32 = 4;
 
 // The opcodes of the requests for a press elsewhere.
 const ARM: u32 = 1;
-const DISARM: u32 = 2;
 const ADD_TO_GROUP: u32 = 3;
 const REMOVE_FROM_GROUP: u32 = 4;
 const IGNORE_LAYER_CLICKS: u32 = 5;
@@ -824,7 +823,7 @@ fn a_window_with_the_keyboard_hears_of_each_press_elsewhere() {
     desk.hears(away, 0, &[]);
     desk.hears(keyboard, 2, &[2, desk.surface]);
     assert_eq!(heard_away(&desk), (1, true));
-    assert_eq!(asked_away(&mut desk, away).last(), Some(&(DISARM, vec![])));
+    assert_eq!(asked_away(&mut desk, away), [(ARM, vec![])]);
 }
 
 #[test]
@@ -840,4 +839,21 @@ fn a_press_on_a_popup_is_one_in_its_window() {
     let at = |what| requests.iter().position(|asked| (asked.0, asked.1) == what);
     let (left, gone) = (at((away, REMOVE_FROM_GROUP)), at((surface, 0)));
     assert!(left.is_some() && left < gone, "{requests:?}");
+}
+
+/// The keyboard went to a window that opened by itself, or by a key: no press closed the menu, and
+/// the next one, on this window's own title bar, comes before the keyboard is back.
+#[test]
+fn a_window_the_keyboard_left_without_a_press_hears_of_the_next_one() {
+    let Some(mut desk) = Desk::new(POINTER | KEYBOARD) else { return };
+    let away = desk.away();
+    let keyboard = desk.keyboard.unwrap();
+    desk.keys_go_to(desk.surface, 1);
+    desk.hears(keyboard, 2, &[2, desk.surface]);
+    let asked = asked_away(&mut desk, away);
+    assert_eq!(asked.last(), Some(&(ARM, vec![])), "it still listens: {asked:?}");
+    assert_eq!(heard_away(&desk), (0, true));
+    desk.hears(away, 0, &[]);
+    assert_eq!(heard_away(&desk).0, 1);
+    assert_eq!(asked_away(&mut desk, away), [], "one press, not each one");
 }
