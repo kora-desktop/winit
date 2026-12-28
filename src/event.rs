@@ -549,6 +549,16 @@ pub enum WindowEvent {
     /// this event; see [`crate::platform::wayland::WindowExtWayland::set_app_commands`].
     AppCommand(crate::window::AppCommandRequest),
 
+    /// The mouse or a finger was pressed outside this window while it had the keyboard: on its
+    /// title bar, on the empty desktop or on another window, not on a panel.
+    ///
+    /// What a press beside it closes, such as an open menu, closes now. The window keeps the
+    /// keyboard unless [`Focused(false)`](Self::Focused) follows.
+    ///
+    /// Only Kora Wayland compositors implementing `zcosmic_layer_surface_dismiss_manager_v1`
+    /// produce this event.
+    PressedAway,
+
     /// Drag-and-drop event from the Wayland compositor.
     ///
     /// This event is sent when the `wl_data_device` protocol delivers DnD events

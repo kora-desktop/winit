@@ -42,6 +42,7 @@ use crate::platform_impl::wayland::types::kora_halo_header::KoraHaloHeaderManage
 use crate::platform_impl::wayland::types::kora_toplevel_identity::IdentityManager;
 use crate::platform_impl::wayland::types::kwin_blur::KWinBlurManager;
 use crate::platform_impl::wayland::types::layer_shadow::LayerShadowManager;
+use crate::platform_impl::wayland::types::press_away::PressAwayManager;
 use crate::platform_impl::wayland::types::wayland_dnd::{DndSessionState, WaylandDndManager};
 use crate::platform_impl::wayland::types::wp_fractional_scaling::FractionalScalingManager;
 use crate::platform_impl::wayland::types::wp_viewporter::ViewporterState;
@@ -181,6 +182,9 @@ pub struct WinitState {
     /// Publishes windows' commands to the shell.
     pub app_commands_manager: Option<AppCommandsManager>,
 
+    /// Tells a window of a press that landed elsewhere.
+    pub press_away_manager: Option<PressAwayManager>,
+
     /// Wayland DnD (drag-and-drop) manager.
     pub dnd_manager: Option<WaylandDndManager>,
 
@@ -287,6 +291,7 @@ impl WinitState {
             )
             .ok(),
             app_commands_manager: AppCommandsManager::new(globals, queue_handle).ok(),
+            press_away_manager: PressAwayManager::new(globals, queue_handle).ok(),
 
             dnd_manager: WaylandDndManager::new(globals, queue_handle).ok(),
             dnd_data_devices: Vec::new(),

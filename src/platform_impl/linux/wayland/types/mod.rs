@@ -13,6 +13,7 @@ pub mod kora_halo_header;
 pub mod kora_toplevel_identity;
 pub mod kwin_blur;
 pub mod layer_shadow;
+pub mod press_away;
 pub mod wayland_dnd;
 pub mod wp_fractional_scaling;
 pub mod wp_viewporter;
