@@ -21,6 +21,7 @@ use crate::platform_impl::wayland::types::cosmic_corner_radius::CornerRadiusCont
 use crate::platform_impl::wayland::types::cosmic_tooltip::TooltipHandle;
 use crate::platform_impl::wayland::types::kwin_blur::OrgKdeKwinBlur;
 use crate::platform_impl::wayland::types::layer_shadow::ShadowController;
+use crate::platform_impl::wayland::types::press_away::Included;
 use crate::platform_impl::wayland::WindowId;
 use crate::window::WindowId as PublicWindowId;
 
@@ -266,6 +267,8 @@ impl Unshown {
 
 /// State for a popup surface.
 pub struct PopupState {
+    /// Makes a press on this popup one in its window. Dropped before the surface it names.
+    pub included: Option<Included>,
     /// The sctk popup instance.
     pub popup: Popup,
     /// The toplevel this popup's tree belongs to, even when its parent is a popup.
@@ -408,6 +411,7 @@ impl PopupState {
         viewport: Option<WpViewport>,
     ) -> Self {
         Self {
+            included: None,
             popup,
             parent_id,
             parent_popup: None,

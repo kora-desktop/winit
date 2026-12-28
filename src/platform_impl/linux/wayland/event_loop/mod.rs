@@ -1046,6 +1046,9 @@ impl ActiveEventLoop {
             viewport,
         );
 
+        popup_state.included =
+            parent_window.lock().unwrap().include_popup(popup_state.popup.wl_surface());
+
         // Held for the popup's lifetime: dropping either object tells the
         // compositor to stop.
         popup_state.background_effect = background_effect;

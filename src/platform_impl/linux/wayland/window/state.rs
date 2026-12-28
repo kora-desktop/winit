@@ -36,7 +36,6 @@ use crate::cursor::CustomCursor as RootCustomCursor;
 use crate::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Size};
 use crate::error::{ExternalError, NotSupportedError};
 use crate::platform::wayland::ImeSurroundingText;
-use crate::platform_impl::wayland::logical_to_physical_rounded;
 use crate::platform_impl::wayland::types::background_effect::{
     BackgroundEffect, BackgroundEffectManager,
 };
@@ -57,11 +56,13 @@ use crate::platform_impl::wayland::types::cosmic_surface_embed::{
 };
 use crate::platform_impl::wayland::types::cursor::{CustomCursor, SelectedCursor};
 use crate::platform_impl::wayland::types::kwin_blur::{KWinBlurManager, OrgKdeKwinBlur};
+use crate::platform_impl::wayland::types::press_away::{Included, PressAway};
 use crate::platform_impl::wayland::types::wayland_dnd::{
     request_data, SharedDndOfferState, WaylandDndManager,
 };
 use crate::platform_impl::wayland::types::xdg_dialog::XdgDialog;
 use crate::platform_impl::wayland::types::xdg_foreign::ImportedToplevel;
+use crate::platform_impl::wayland::{logical_to_physical_rounded, make_wid};
 use crate::platform_impl::{PlatformCustomCursor, WindowId};
 use crate::window::{CursorGrabMode, CursorIcon, ImePurpose, ResizeDirection, Theme};
 
@@ -86,6 +87,7 @@ pub struct WindowState {
     identity: Option<crate::platform_impl::wayland::types::kora_toplevel_identity::IdentityHandle>,
     app_commands:
         Option<crate::platform_impl::wayland::types::kora_app_commands::AppCommandsHandle>,
+    press_away: Option<PressAway>,
     /// Seat and serial of the latest key press while this window or a popup of it had
     /// the keyboard, for requests that must name the input that caused them.
     last_key_press: Option<(WlSeat, u32)>,
@@ -309,6 +311,10 @@ impl WindowState {
                 .as_ref()
                 .zip(window.xdg_toplevel())
                 .map(|(manager, toplevel)| manager.get_commands(toplevel, queue_handle)),
+            press_away: winit_state.press_away_manager.as_ref().map(|manager| {
+                let surface = window.wl_surface();
+                manager.watch(make_wid(surface), surface, queue_handle)
+            }),
             last_key_press: None,
             blur: None,
             blur_manager: winit_state.kwin_blur_manager.clone(),
@@ -1307,12 +1313,32 @@ impl WindowState {
     #[inline]
     pub fn add_seat_focus(&mut self, seat: ObjectId) {
         self.seat_focus.insert(seat);
+        self.listen_for_presses_away();
     }
 
     /// Remove seat focus from the window.
     #[inline]
     pub fn remove_seat_focus(&mut self, seat: &ObjectId) {
+        // It goes on listening for one press more: a menu left open closes with that.
         self.seat_focus.remove(seat);
+    }
+
+    /// Asks to hear of the next press elsewhere while the window has the keyboard: one window a
+    /// press, not all of them.
+    pub fn listen_for_presses_away(&self) {
+        if let Some(press_away) = self.press_away.as_ref().filter(|_| self.has_focus()) {
+            press_away.listen();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn press_away_id(&self) -> Option<u32> {
+        self.press_away.as_ref().map(PressAway::id)
+    }
+
+    /// A press on `popup` is no press elsewhere while the returned value lives.
+    pub fn include_popup(&self, popup: &WlSurface) -> Option<Included> {
+        self.press_away.as_ref().map(|press_away| press_away.include(popup))
     }
 
     /// Create or destroy a keyboard-shortcuts inhibitor for this window. While
